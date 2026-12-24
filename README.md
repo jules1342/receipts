@@ -7,7 +7,8 @@ A phone web app (PWA) that photographs receipts, straightens and cleans the imag
 - `receipts.html` is the only source file. Edit this.
 - `_build/build.js` compiles it into `app/index.html` with React inlined. Never edit `app/index.html` by hand.
 - `_build/icons.js` regenerates the two icons. `_build/serve.js` is a local test server.
-- `app/` is the folder that deploys. It holds `index.html`, `manifest.webmanifest`, `sw.js`, two icons.
+- `app/` is the folder that deploys. It holds `index.html`, `manifest.webmanifest`, `sw.js`, two icons, and `pdf/`.
+- `app/pdf/` is pdf.js 6.5.438 (the legacy build of `pdfjs-dist`, `.mjs` renamed to `.js`), its fonts and its image decoders. It loads only when a PDF is added. The service worker caches it, so to upgrade it, use a new folder name.
 
 ## Build
 ```bash
@@ -31,8 +32,16 @@ To ship a change: edit `receipts.html`, bump `BUILD_VERSION`, build, then commit
 ## Install on the phone
 Open the site in Chrome on Android, tap the menu, Add to Home screen, Install. It opens full screen and works offline. Allow the camera when asked.
 
+## Background reading
+The + button opens the camera. Each photo is saved at once as its own receipt with `readState: 'queued'`. The `reader` in `receipts.html` then crops and reads it. A receipt stays queued while the phone is offline, Claude is busy, or the key is missing, and the reader tries again on the next open. Android can pause the app in the background, so a read can finish only when the app opens again.
+
+The uncropped photo stays on the phone (`originals`) until the receipt is checked, or for 30 days if it read cleanly. It never goes to Drive or into an export. **Fix crop** on the receipt uses it.
+
+## PDFs and sharing
+A PDF becomes one page image for each page, to a maximum of 20. Claude reads the first 8. The PDF itself is not kept. Android offers Receipts in the share sheet for PDFs and images, through `share_target` in the manifest and `takeShare` in `sw.js`. An installed app can take a day or more to show a manifest change.
+
 ## Claude API key
-Settings, paste the key from console.anthropic.com. It stays in the browser storage on the phone and calls go straight to Anthropic. Extraction uses `claude-opus-5` at low effort with a JSON schema, roughly one to three cents a receipt.
+Settings, paste the key from console.anthropic.com. It stays in the browser storage on the phone and calls go straight to Anthropic. Extraction uses `claude-opus-5-6` at low effort with a JSON schema, at an estimated two to four cents a receipt. Anthropic keeps Opus 5.6 requests for 30 days.
 
 ## Google Drive sync
 Sync goes through the **App Data relay**, a small Google Apps Script in Julian's Google account that does the Drive work, so the phone never signs in to Google and nothing expires. The script and its setup steps live in the Macro repo (`drive-relay/Code.gs`, and the Drive section of its README). One relay serves both apps, and the link is shared between them, so linking in either app links both.

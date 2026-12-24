@@ -100,7 +100,7 @@
   <script type="text/babel" data-presets="react">
     const { useState, useEffect, useRef, useMemo, useCallback } = React;
 
-    const BUILD_VERSION = '2026-12-24a-review-fixes';
+    const BUILD_VERSION = '2026-12-24b-snap-pdf-claims';
     // Last errors are kept on the device so a blank screen can be explained from Settings, Diagnostics.
     const ERR_KEY = 'receipts_errors';
     const logError = (where, e) => {
@@ -222,6 +222,19 @@
     const markSync = (store) => { if (store === 'receipts' || store === 'images') { try { driveSync.mark(); } catch (_) {} } };
     const dbPut = async (store, obj) => { const r = await tx(store, 'readwrite', (s) => s.put(obj)); markSync(store); return r; };
     const dbDel = async (store, id) => { const r = await tx(store, 'readwrite', (s) => s.delete(id)); markSync(store); return r; };
+    // Read, change and write one receipt in a single transaction, so background work never writes back a stale copy.
+    // fn gets the stored receipt and returns the new one, or null to leave it alone. Resolves to what was written, or null.
+    const dbPatch = async (id, fn) => {
+      const db = await openDB();
+      const out = await new Promise((res, rej) => {
+        const t = db.transaction('receipts', 'readwrite'); const st = t.objectStore('receipts'); let next = null;
+        const g = st.get(id);
+        g.onsuccess = () => { try { next = g.result ? fn(g.result) : null; if (next) st.put(next); } catch (e) { t.abort(); rej(e); } };
+        t.oncomplete = () => res(next); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error);
+      });
+      if (out) markSync('receipts');
+      return out;
+    };
     const dbGetImageBlob = async (id) => { const r = await dbGet('images', id); return r ? r.blob : null; };
 
     const uid = () => (Date.now().toString(36) + Math.random().toString(36).slice(2, 8));
@@ -239,6 +252,16 @@
       return `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
     };
     const gstOf = (total) => { const t = +total; return isNaN(t) ? null : Math.round(t / 11 * 100) / 100; };
+    // GST as printed when it is known. A receipt with GST-free items is not total / 11.
+    const isNum = (v) => v !== null && v !== undefined && v !== '' && !isNaN(+v);
+    const gstFor = (r) => !r.gstIncluded ? null : isNum(r.gst) ? +r.gst : gstOf(r.total);
+    const addMonths = (iso, n) => { const [y, m, d] = iso.split('-').map(Number); const t = new Date(y, m - 1 + n, 1); const last = new Date(t.getFullYear(), t.getMonth() + 1, 0).getDate(); return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(Math.min(d, last)).padStart(2, '0')}`; };
+    const timeLeft = (iso) => { const days = Math.round((new Date(iso + 'T00:00:00') - new Date(todayISO() + 'T00:00:00')) / 86400000); if (days < 0) return 'ended'; if (days === 0) return 'ends today'; if (days < 60) return `${days} day${days === 1 ? '' : 's'} left`; const m = Math.floor(days / 30.44); return m < 24 ? `${m} months left` : `${Math.floor(m / 12)} years left`; };
+    // Warranty and Reimbursable stay ordinary tags; these find them whatever the exact wording
+    const isWarrantyTag = (t) => /^warrant/i.test(t), isClaimTag = (t) => /^reimburs/i.test(t);
+    const isClaim = (r) => (r.tags || []).some(isClaimTag);
+    const CLAIM_LABEL = { owed: 'To claim', claimed: 'Claimed', paid: 'Paid back' };
+    const FIELD_LABEL = { merchant: 'merchant', date: 'date', total: 'total', category: 'category', gst: 'GST' };
     const monthLabel = (iso) => { const d = new Date(iso + 'T00:00:00'); return isNaN(d) ? 'Unknown date' : d.toLocaleDateString('en-AU', { month: 'long', year: 'numeric' }); };
     const catColour = (cat, cats) => { const i = Math.max(0, cats.indexOf(cat)); return CATEGORY_COLOURS[i % CATEGORY_COLOURS.length]; };
 
@@ -450,7 +473,7 @@
       for (const c of pre.slice(0, 40)) { const v = c.val * Math.pow(coverage(c.q), 2); if (v > bestVal) { bestVal = v; best = c; } }
       const detected = !!(best && best.sides.some(x => !x.fb));
       let quad = best ? best.q.map(p => ({ x: Math.min(W, Math.max(0, p.x)), y: Math.min(H, Math.max(0, p.y)) })) : null;
-      return { quad, lines, detected, W, H };
+      return { quad, lines, detected, solid: best ? best.sides.filter(x => !x.fb && !x.guess).length : 0, W, H };
     };
 
     const lineIntersect = (a, b) => {
@@ -599,12 +622,13 @@
         merchant: { type: ['string', 'null'], description: 'Business name as printed, cleaned of address and ABN' },
         date: { type: ['string', 'null'], description: 'Purchase date as YYYY-MM-DD. Australian receipts print dd/mm/yyyy.' },
         total: { type: ['number', 'null'], description: 'Final amount paid including tax' },
-        gst: { type: ['number', 'null'], description: 'GST or tax amount if printed, else null' },
+        gst: { type: ['number', 'null'], description: 'GST amount exactly as printed, else null. Never calculate it: a receipt with GST-free items is not total / 11.' },
         currency: { type: 'string', description: 'ISO code, AUD unless clearly otherwise' },
         category: { type: ['string', 'null'], description: 'One of the allowed categories, or null if none fits' },
         suggested_tags: { type: 'array', items: { type: 'string' }, description: 'Subset of the allowed tags that clearly apply' },
         items_summary: { type: 'string', description: 'The item, as simply as possible: the plain type of thing, or brand plus model for a durable good. Examples: Fuel, Gas, Water, Electricity, Rates instalment 3, Groceries, AirPods Pro, Braun shaver 9477cc, Samsung Jet 95 stick vac. One to four words. Never quantities, litres, prices, or a list of line items.' },
         warranty_note: { type: ['string', 'null'], description: 'Any warranty period or product serial printed on the receipt, else null' },
+        warranty_months: { type: ['integer', 'null'], description: 'Length of the warranty in months, only if a period is printed, else null' },
         receipt_number: { type: ['string', 'null'], description: 'The number that identifies THIS document only: receipt number, invoice number, tax invoice number, transaction or order number. Null if the only numbers are account, customer, reference, biller, BPAY, meter or property numbers, which repeat on every bill from that supplier.' },
         account_number: { type: ['string', 'null'], description: 'Account, customer or reference number for the supplier, if printed. Never put this in receipt_number.' },
         confidence: {
@@ -613,9 +637,9 @@
           required: ['merchant', 'date', 'total', 'category']
         }
       },
-      required: ['merchant', 'date', 'total', 'gst', 'currency', 'category', 'suggested_tags', 'items_summary', 'warranty_note', 'receipt_number', 'account_number', 'confidence']
+      required: ['merchant', 'date', 'total', 'gst', 'currency', 'category', 'suggested_tags', 'items_summary', 'warranty_note', 'warranty_months', 'receipt_number', 'account_number', 'confidence']
     };
-    const extractReceipt = async (pageDataUrls, apiKey, categories, tags) => {
+    const extractReceipt = async (pageDataUrls, apiKey, categories, tags, retry = true) => {
       if (!apiKey) { const e = new Error('No API key. Add one in Settings.'); e.kind = 'no_key'; throw e; }
       const content = [];
       pageDataUrls.forEach((u, i) => {
@@ -635,10 +659,11 @@
       try {
         resp = await fetch(ANTHROPIC_URL, {
           method: 'POST', signal: ctl.signal,
-          headers: { 'Content-Type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
+          headers: { 'Content-Type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'anthropic-beta': 'server-side-fallback-2026-07-01', 'anthropic-dangerous-direct-browser-access': 'true' },
           body: JSON.stringify({
-            model: 'claude-opus-5',
-            max_tokens: 4000,
+            model: 'claude-opus-5-6',
+            fallbacks: 'default',
+            max_tokens: 8000,
             output_config: { effort: 'low', format: { type: 'json_schema', schema: EXTRACT_SCHEMA } },
             messages: [{ role: 'user', content }]
           })
@@ -653,6 +678,8 @@
       try { j = await resp.json(); }
       catch (_) { const e = new Error('The connection dropped before the answer arrived'); e.kind = 'network'; throw e; }
       finally { clearTimeout(timer); }
+      if (j.stop_reason === 'schema_enforcement_failed' && retry) return extractReceipt(pageDataUrls, apiKey, categories, tags, false);
+      if (j.stop_reason === 'refusal') { const e = new Error('Claude declined to read this image'); e.kind = 'bad_response'; throw e; }
       const text = (j.content || []).filter(c => c.type === 'text').map(c => c.text).join('').trim();
       try { return JSON.parse(text); }
       catch (_) { const m = text.match(/\{[\s\S]*\}/); if (m) { try { return JSON.parse(m[0]); } catch (__) {} } const e = new Error('The model returned something that was not JSON.'); e.kind = 'bad_response'; throw e; }
@@ -747,7 +774,7 @@
     };
     const blobToB64 = (blob) => new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(String(fr.result).split(',')[1] || ''); fr.onerror = () => rej(fr.error); fr.readAsDataURL(blob); });
     const b64ToBlob = (b64, type) => { const bin = atob(b64); const u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return new Blob([u], { type: type || 'image/jpeg' }); };
-    const buildManifest = (receipts, settings) => JSON.stringify({ app: 'Receipts', build: BUILD_VERSION, exportedAt: new Date().toISOString(), categories: settings.categories, tags: settings.tags, notDuplicates: settings.notDuplicates || [], receipts: receipts.map(r => ({ ...r, thumb: undefined })) });
+    const buildManifest = (receipts, settings) => JSON.stringify({ app: 'Receipts', build: BUILD_VERSION, exportedAt: new Date().toISOString(), categories: settings.categories, tags: settings.tags, notDuplicates: settings.notDuplicates || [], receipts: receipts.map(r => ({ ...r, thumb: undefined, originals: undefined })) });
 
     // Uploads images Drive does not have yet, renames any whose receipt details changed,
     // then rewrites receipts.json. Reads straight from IndexedDB and saved settings, so it
@@ -852,8 +879,8 @@
     // ---------- Export / import helpers ----------
     const csvEscape = (v) => { const s = v === null || v === undefined ? '' : String(v); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
     const buildCSV = (receipts) => {
-      const rows = [['id', 'date', 'item', 'merchant', 'total', 'gst_included', 'gst', 'currency', 'category', 'tags', 'receipt_number', 'comments', 'pages', 'needs_review']];
-      receipts.forEach(r => rows.push([r.id, r.date, r.items, r.merchant, r.total, r.gstIncluded ? 'yes' : 'no', r.gstIncluded ? gstOf(r.total) : '', r.currency, r.category, (r.tags || []).join('; '), r.receiptNo || '', r.comments, (r.pages || []).length, r.needsReview ? 'yes' : 'no']));
+      const rows = [['id', 'date', 'item', 'merchant', 'total', 'gst_included', 'gst', 'currency', 'category', 'tags', 'receipt_number', 'comments', 'pages', 'needs_review', 'warranty_ends', 'claim_status']];
+      receipts.forEach(r => rows.push([r.id, r.date, r.items, r.merchant, r.total, r.gstIncluded ? 'yes' : 'no', gstFor(r) ?? '', r.currency, r.category, (r.tags || []).join('; '), r.receiptNo || '', r.comments, (r.pages || []).length, r.needsReview ? 'yes' : 'no', r.warrantyEnd || '', isClaim(r) ? (CLAIM_LABEL[r.claim] || '') : '']));
       return rows.map(r => r.map(csvEscape).join(',')).join('\n');
     };
     // Image file names are descriptive, with the page id in brackets so a restore or import can map them back:
@@ -867,7 +894,7 @@
     const buildExportZip = async (receipts, settings) => {
       const enc = new TextEncoder();
       const entries = [
-        { name: 'receipts.json', data: enc.encode(JSON.stringify({ app: 'Receipts', build: BUILD_VERSION, exportedAt: new Date().toISOString(), categories: settings.categories, tags: settings.tags, notDuplicates: settings.notDuplicates || [], receipts: receipts.map(r => ({ ...r, thumb: undefined })) }, null, 2)) },
+        { name: 'receipts.json', data: enc.encode(JSON.stringify({ app: 'Receipts', build: BUILD_VERSION, exportedAt: new Date().toISOString(), categories: settings.categories, tags: settings.tags, notDuplicates: settings.notDuplicates || [], receipts: receipts.map(r => ({ ...r, thumb: undefined, originals: undefined })) }, null, 2)) },
         { name: 'receipts.csv', data: enc.encode(buildCSV(receipts)) }
       ];
       for (const r of receipts) for (const [i, pid] of (r.pages || []).entries()) {
@@ -915,8 +942,8 @@
       }
       // A manifest may name receipts to remove (a correction pass), then any image no receipt references is dropped.
       let deleted = 0;
-      for (const id of manifest.deleted || []) { const cur = await dbGet('receipts', id); if (!cur) continue; for (const pid of cur.pages || []) await dbDel('images', pid); await dbDel('receipts', id); deleted++; }
-      const allR = await dbGetAll('receipts'); const referenced = new Set(); allR.forEach(r => (r.pages || []).forEach(pid => referenced.add(pid)));
+      for (const id of manifest.deleted || []) { const cur = await dbGet('receipts', id); if (!cur) continue; await deleteReceiptFully(cur); deleted++; }
+      const allR = await dbGetAll('receipts'); const referenced = new Set(); allR.forEach(r => { (r.pages || []).forEach(pid => referenced.add(pid)); rawIds(r).forEach(id => referenced.add(id)); });
       const allI = await dbGetAll('images'); let orphans = 0;
       for (const im of allI) if (!referenced.has(im.id)) { await dbDel('images', im.id); orphans++; }
       return { added, updated, deleted, orphans, categories: manifest.categories || [], tags: manifest.tags || [], notDuplicates: manifest.notDuplicates || [] };
@@ -929,9 +956,15 @@
     };
 
     // ---------- Extraction helpers shared by the capture flow and the re-read button ----------
+    // The largest image the model looks at without shrinking it: 2576 px on the long side and 4784 tiles of 28 px.
+    const AI_MAX_PX = 2576, AI_MAX_TOKENS = 4784, AI_MAX_PAGES = 8;
     const extractPages = async (blobs, settings) => {
       const urls = [];
-      for (const b of blobs) { const c = await blobToCanvas(b, 1568); urls.push(c.toDataURL('image/jpeg', 0.85)); c.width = 0; c.height = 0; }
+      for (const b of blobs.slice(0, AI_MAX_PAGES)) {
+        const c = await blobToCanvas(b, AI_MAX_PX);
+        let k = 1; while (Math.ceil(c.width * k / 28) * Math.ceil(c.height * k / 28) > AI_MAX_TOKENS) k -= 0.01;
+        urls.push(scaleCanvas(c, Math.floor(Math.max(c.width, c.height) * k), 0.88)); c.width = 0; c.height = 0;
+      }
       return extractReceipt(urls, settings.apiKey, settings.categories, settings.tags);
     };
     // Build a form draft from an extraction result. `base` is an existing receipt for a re-read, or null for a new one.
@@ -943,6 +976,10 @@
       const tags = data && Array.isArray(data.suggested_tags) ? data.suggested_tags.map(t => settings.tags.map(x => x).find(x => x.toLowerCase() === String(t).toLowerCase())).filter(Boolean) : [];
       const has = (v) => v !== null && v !== undefined && v !== '';
       const b = base || {};
+      const printedGst = data && data.gst > 0 ? data.gst : null;
+      if (printedGst !== null && has(data.total) && (data.currency || 'AUD') === 'AUD' && printedGst > gstOf(data.total) + 0.05) unsure.push('gst'); // more than a tenth of the price cannot be right
+      const allTags = Array.from(new Set([...(b.tags || []), ...tags]));
+      const boughtOn = data && data.date; // never from a placeholder date: a wrong warranty end is worse than none
       const note = data && data.warranty_note ? `Warranty: ${data.warranty_note}` : '';
       const comments = b.comments ? (note && !b.comments.includes(note) ? b.comments + '\n' + note : b.comments) : note;
       return {
@@ -950,10 +987,12 @@
         merchant: has(data && data.merchant) ? data.merchant : (b.merchant || ''),
         date: has(data && data.date) ? data.date : (b.date || todayISO()),
         total: has(data && data.total) ? data.total : (has(b.total) ? b.total : ''),
-        gstIncluded: data ? !!(data.gst > 0) : !!b.gstIncluded,
+        gstIncluded: data ? printedGst !== null : !!b.gstIncluded, gst: data ? printedGst : (b.gst ?? null),
+        warrantyEnd: b.warrantyEnd || (data && data.warranty_months > 0 && /^\d{4}-\d{2}-\d{2}$/.test(boughtOn || '') ? addMonths(boughtOn, data.warranty_months) : ''),
+        claim: b.claim || (allTags.some(isClaimTag) && !isClaim(b) ? 'owed' : ''),
         currency: (data && data.currency) || b.currency || settings.currency,
         category: cat || b.category || '',
-        tags: Array.from(new Set([...(b.tags || []), ...tags])),
+        tags: allTags,
         comments, items: has(data && data.items_summary) ? data.items_summary : (b.items || ''),
         receiptNo: has(data && data.receipt_number) ? String(data.receipt_number).trim() : (b.receiptNo || ''),
         accountNo: has(data && data.account_number) ? String(data.account_number).trim() : (b.accountNo || ''),
@@ -961,6 +1000,156 @@
       };
     };
     const extractErrMsg = (e) => e.kind === 'no_key' ? 'No API key set. Fill the details in by hand, or add a key in Settings.' : `Reading failed: ${e.message}. Fill in the details by hand.`;
+
+    // ---------- Snap and go: photos are saved at once, then cropped and read in the background ----------
+    // A receipt with readState 'queued' is waiting to be read; 'failed' means Claude answered with something unusable.
+    // originals: [{ raw, page }] keeps the uncropped photo of each page on this phone until the receipt is checked,
+    // so a bad automatic crop can be redone. Raw photos never go to Drive or into an export.
+    const rawIds = (r) => (r.originals || []).map(o => o.raw);
+    const dropOriginals = async (r) => { for (const id of rawIds(r)) await tx('images', 'readwrite', (s) => s.delete(id)); };
+    const autoPage = async (blob, enhance) => {
+      const c = await blobToCanvas(blob, 3200);
+      const d = detectReceipt(c);
+      // Crop only when at least three real edges were found. A guessed crop could cut off the total.
+      let page = d.quad && d.solid >= 3 ? warpQuad(c, d.quad, PAGE_MAX_PX) : null;
+      if (page) { c.width = 0; c.height = 0; } else page = c;
+      const out = enhance ? enhanceCanvas(page) : page;
+      const b = await canvasToBlob(out, PAGE_JPEG_Q);
+      page.width = 0; page.height = 0; out.width = 0; out.height = 0;
+      return b;
+    };
+    const reader = (() => {
+      const subs = new Set(), held = new Set();
+      let running = false, again = false, timer = null, tries = 0, problem = '', reading = '';
+      const emit = (receipt) => subs.forEach(fn => { try { fn({ receipt, problem, reading }); } catch (_) {} });
+      const patch = async (id, fn) => { const r = await dbPatch(id, fn); if (r) emit(r); return r; };
+      const nap = (ms) => new Promise(res => setTimeout(res, ms));
+      const prepare = async (id) => {
+        let r = await dbGet('receipts', id);
+        for (const o of (r && r.originals) || []) {
+          if (o.page) continue;
+          const raw = await dbGetImageBlob(o.raw); if (!raw) continue;
+          await nap(30);
+          const blob = await autoPage(raw, loadSettings().enhanceDefault); const pid = uid();
+          const thumb = (r.pages || []).length ? null : await makeThumb(blob);
+          await dbPut('images', { id: pid, blob });
+          r = await patch(id, (cur) => ({ ...cur, pages: [...(cur.pages || []), pid], thumb: cur.thumb || thumb, originals: (cur.originals || []).map(x => x.raw === o.raw ? { ...x, page: pid } : x), updatedAt: new Date().toISOString() }));
+          if (!r) { await dbDel('images', pid); return null; } // deleted meanwhile
+        }
+        return r;
+      };
+      const run = async () => {
+        if (running) { again = true; return; }
+        running = true; clearTimeout(timer); timer = null; problem = '';
+        const seen = new Set();
+        try {
+          for (;;) {
+            const next = (await dbGetAll('receipts')).filter(r => r.readState === 'queued' && !held.has(r.id) && !seen.has(r.id)).sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''))[0];
+            if (!next) break;
+            seen.add(next.id);
+            let r = null;
+            try { r = await prepare(next.id); }
+            catch (e) { logError('prepare', e); await patch(next.id, (cur) => ({ ...cur, readState: 'failed', readError: 'The photo could not be processed: ' + (e && e.message || e), needsReview: true, updatedAt: new Date().toISOString() })); continue; }
+            if (!r || r.readState !== 'queued' || !(r.pages || []).length || problem) continue; // after a problem, still crop the rest
+            const settings = loadSettings();
+            if (!settings.apiKey) { problem = 'no_key'; continue; }
+            if (navigator.onLine === false) { problem = 'offline'; continue; }
+            reading = r.id; emit(null);
+            try {
+              const blobs = []; for (const pid of r.pages) { const b = await dbGetImageBlob(pid); if (b) blobs.push(b); }
+              const data = await extractPages(blobs, settings); tries = 0;
+              await patch(r.id, (cur) => {
+                if (cur.readState !== 'queued' || cur.pages.join() !== r.pages.join()) return null; // filled in by hand, or a page changed: that wins
+                const d = draftFromExtraction(data, settings, cur);
+                return { ...cur, ...d, id: cur.id, pages: cur.pages, total: d.total === '' ? null : d.total, readState: null, readError: '', updatedAt: new Date().toISOString() };
+              });
+            } catch (e) {
+              if (e.kind === 'network' || e.status === 429 || e.status >= 500) { problem = 'retry'; timer = setTimeout(run, Math.min(15, Math.pow(2, tries++)) * 60000); }
+              else if (e.status === 401 || e.status === 403) problem = 'key';
+              else { logError('background read', e); await patch(r.id, (cur) => cur.readState !== 'queued' ? null : ({ ...cur, readState: 'failed', readError: e.message, needsReview: true, unsure: ['merchant', 'date', 'total', 'category'], updatedAt: new Date().toISOString() })); }
+            }
+            reading = '';
+          }
+        } catch (e) { logError('reader', e); }
+        reading = ''; running = false; emit(null);
+        if (again) { again = false; run(); }
+      };
+      window.addEventListener('online', () => run());
+      document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') run(); });
+      return {
+        run, patch, emit,
+        hold: (id) => held.add(id), releaseAll: () => { if (held.size) held.clear(); run(); },
+        requeue: async (id) => { await patch(id, (cur) => ({ ...cur, readState: 'queued', readError: '', needsReview: false, updatedAt: new Date().toISOString() })); run(); },
+        subscribe: (fn) => { subs.add(fn); return () => subs.delete(fn); },
+      };
+    })();
+    // Saves a receipt that still has to be read. raws need cropping; pages (a PDF, a screenshot) are used as they are.
+    const createQueued = async ({ raws = [], pages = [], hold = false }) => {
+      const id = uid(), now = new Date().toISOString(), originals = [], pids = [];
+      if (hold) reader.hold(id);
+      for (const blob of raws) { const raw = uid(); await tx('images', 'readwrite', (s) => s.put({ id: raw, blob })); originals.push({ raw, page: null }); }
+      for (const blob of pages) { const pid = uid(); await dbPut('images', { id: pid, blob }); pids.push(pid); }
+      const r = { id, createdAt: now, updatedAt: now, merchant: '', date: todayISO(), total: null, gstIncluded: false, gst: null, currency: loadSettings().currency, category: '', tags: [], comments: '', items: '', receiptNo: '', accountNo: '', unsure: [], needsReview: false, pages: pids, originals, thumb: pages.length ? await makeThumb(pages[0]) : null, readState: 'queued' };
+      await dbPut('receipts', r); reader.emit(r);
+      return r;
+    };
+    // Originals of receipts that read cleanly and were never opened are kept for 30 days, then let go.
+    const pruneOriginals = async () => {
+      const limit = new Date(Date.now() - 30 * 86400000).toISOString();
+      for (const r of await dbGetAll('receipts')) if ((r.originals || []).length && !r.needsReview && !r.readState && (r.createdAt || '') < limit) { await dropOriginals(r); await reader.patch(r.id, (cur) => ({ ...cur, originals: [] })); }
+    };
+
+    // ---------- PDFs: each page becomes an ordinary page image, so viewing, sync and export need nothing new ----------
+    const PDF_MAX_PAGES = 20;
+    let pdfLib = null;
+    const loadPdfLib = async () => {
+      if (pdfLib) return pdfLib;
+      const base = new URL('./pdf/', document.baseURI).href;
+      let lib; try { lib = await import(base + 'pdf.min.js'); } catch (_) { throw new Error('The PDF reader could not load. It needs a connection the first time.'); }
+      lib.GlobalWorkerOptions.workerSrc = base + 'pdf.worker.min.js';
+      pdfLib = lib; return lib;
+    };
+    const pdfToPages = async (file) => {
+      const lib = await loadPdfLib(); const base = new URL('./pdf/', document.baseURI).href;
+      const task = lib.getDocument({ data: new Uint8Array(await file.arrayBuffer()), standardFontDataUrl: base + 'fonts/', wasmUrl: base + 'wasm/' });
+      try {
+        let doc; try { doc = await task.promise; } catch (e) { throw new Error(e && e.name === 'PasswordException' ? 'It is locked with a password.' : 'It is not a readable PDF.'); }
+        const out = [];
+        for (let n = 1; n <= Math.min(doc.numPages, PDF_MAX_PAGES); n++) {
+          const page = await doc.getPage(n); const v1 = page.getViewport({ scale: 1 });
+          const viewport = page.getViewport({ scale: 2400 / Math.max(v1.width, v1.height) });
+          const c = document.createElement('canvas'); c.width = Math.round(viewport.width); c.height = Math.round(viewport.height);
+          await page.render({ canvas: c, viewport }).promise;
+          out.push(await canvasToBlob(c, PAGE_JPEG_Q)); c.width = 0; c.height = 0;
+        }
+        return { pages: out, cut: Math.max(0, doc.numPages - PDF_MAX_PAGES) };
+      } finally { task.destroy().catch(() => {}); }
+    };
+    const isPdf = (f) => f.type === 'application/pdf' || /\.pdf$/i.test(f.name || '');
+    // One receipt per file, from the gallery, the PDF picker or the Android share sheet.
+    const ingestFiles = async (files) => {
+      let added = 0; const problems = [];
+      for (const f of files) {
+        const name = f.name || 'That file';
+        try {
+          if (isPdf(f)) { const { pages, cut } = await pdfToPages(f); await createQueued({ pages }); if (cut) problems.push(`${name}: only the first ${PDF_MAX_PAGES} pages were kept.`); }
+          else if (f.type === 'image/png') { const c = await fileToCanvas(f, PAGE_MAX_PX); const b = await canvasToBlob(c, PAGE_JPEG_Q); c.width = 0; c.height = 0; await createQueued({ pages: [b] }); } // a screenshot: no paper edges to find
+          else { const c = await fileToCanvas(f, 3200); const b = await canvasToBlob(c, 0.9); c.width = 0; c.height = 0; await createQueued({ raws: [b] }); }
+          added++;
+        } catch (e) { logError('ingest', e); problems.push(`${name} was not added. ${isPdf(f) ? e.message : 'It is not an image the app can open.'}`); }
+      }
+      reader.run();
+      return { added, problems };
+    };
+    // Files shared from another app wait in a cache that the service worker filled.
+    const SHARE_CACHE = 'receipts-share';
+    const takeShared = async () => {
+      const files = [];
+      if (!('caches' in window) || !(await caches.has(SHARE_CACHE))) return files;
+      const c = await caches.open(SHARE_CACHE);
+      for (const req of await c.keys()) { const resp = await c.match(req); if (resp) files.push({ key: req, file: new File([await resp.blob()], decodeURIComponent(resp.headers.get('x-name') || 'shared'), { type: resp.headers.get('content-type') || '' }) }); }
+      return files;
+    };
 
     // ---------- Pinch-zoom and pan container, used wherever an image is shown ----------
     function ZoomPane({ children, style, onScale, maxScale = 6 }) {
@@ -1003,7 +1192,7 @@
       if (n === 'NotReadableError') return 'The camera is busy in another app. Close other camera apps and try again.';
       return (e && e.message) ? e.message : 'Could not start the camera.';
     };
-    function InAppCamera({ onCapture, onCancel, onPick, pageNo, settings, setSettings }) {
+    function InAppCamera({ onSnap, onMore, footer, onCapture, onCancel, onPick, pageNo, settings, setSettings }) {
       const videoRef = useRef(null); const streamRef = useRef(null);
       const [cams, setCams] = useState([]); const [camIdx, setCamIdx] = useState(0);
       const [ready, setReady] = useState(false); const [err, setErr] = useState(null); const [busy, setBusy] = useState(false);
@@ -1108,6 +1297,7 @@
             canvas = document.createElement('canvas'); canvas.width = w; canvas.height = h; canvas.getContext('2d', { willReadFrequently: true }).drawImage(v, 0, 0, w, h);
           }
           canvas.captureHow = how;
+          if (onSnap) { try { await onSnap(canvas); } catch (e) { logError('snap', e); alert('That photo was not saved: ' + (e && e.message || e)); } setBusy(false); return; }
           stopStream();
           onCapture(canvas);
         } catch (e) { setErr(cameraErrMsg(e)); setBusy(false); }
@@ -1118,7 +1308,8 @@
             <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', color: '#fff', padding: 24, textAlign: 'center', gap: 16 }}>
               <div style={{ fontSize: 16, fontWeight: 600 }}>Camera unavailable</div>
               <div style={{ fontSize: 13, opacity: 0.85 }}>{err}</div>
-              <label className="btn" style={{ background: '#fff', color: '#000' }}>Choose a photo instead<input type="file" accept="image/*" hidden onChange={e => e.target.files[0] && onPick(e.target.files[0])} /></label>
+              <label className="btn" style={{ background: '#fff', color: '#000' }}>Choose a photo instead<input type="file" accept="image/*" hidden onChange={e => e.target.files[0] && onPick(e.target.files[0], [...e.target.files])} /></label>
+              {onMore && <button onClick={onMore} style={{ background: 'transparent', color: '#fff', border: '1px solid #666', borderRadius: 10, padding: '10px 20px' }}>PDF, or enter by hand</button>}
               <button onClick={onCancel} style={{ background: 'transparent', color: '#fff', border: '1px solid #666', borderRadius: 10, padding: '10px 20px' }}>Close</button>
             </div>
           ) : (
@@ -1128,15 +1319,17 @@
                 {!ready && <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#fff', fontSize: 14 }}>Starting camera...</div>}
                 {busy && <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(0,0,0,0.35)', color: '#fff' }}>Capturing...</div>}
                 {reticle && <div style={{ position: 'absolute', left: reticle.x - 30, top: reticle.y - 30, width: 60, height: 60, border: '2px solid #fff', borderRadius: 4, pointerEvents: 'none', animation: 'focusPulse 0.9s ease-out forwards' }} />}
-                <div style={{ position: 'absolute', top: 'calc(10px + var(--safe-t))', left: 12, right: 12, display: 'flex', justifyContent: 'space-between', color: '#fff', fontSize: 12, opacity: 0.85, pointerEvents: 'none' }}><span>Page {pageNo}</span><span>{res}</span></div>
+                <div style={{ position: 'absolute', top: 'calc(10px + var(--safe-t))', left: 12, right: 12, display: 'flex', justifyContent: 'space-between', color: '#fff', fontSize: 12, opacity: 0.85, pointerEvents: 'none' }}><span>{pageNo === '' ? '' : `Page ${pageNo}`}</span><span>{res}</span></div>
                 {zoomCaps && <div style={{ position: 'absolute', right: 12, bottom: 34, background: 'rgba(0,0,0,0.5)', color: '#fff', borderRadius: 14, padding: '4px 10px', fontSize: 12, pointerEvents: 'none' }}>{zoom.toFixed(1)}x</div>}
                 {ready && <div style={{ position: 'absolute', bottom: 12, left: 0, right: 0, textAlign: 'center', color: '#fff', opacity: 0.6, fontSize: 11, pointerEvents: 'none' }}>{zoomCaps ? 'Pinch to zoom' : 'Zoom not supported on this lens'}{canTapFocus ? ' · tap to focus' : ''}</div>}
               </div>
               {zoomCaps && <div style={{ background: '#000', padding: '4px 20px 0' }}><input type="range" min={zoomCaps.min} max={zoomCaps.max} step={zoomCaps.step || 0.1} value={zoom} onChange={e => applyZoom(+e.target.value)} style={{ width: '100%' }} /></div>}
+              {footer}
               <div style={{ padding: '12px 20px calc(24px + var(--safe-b))', background: '#000', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 74 }}>
                   <button onClick={() => { stopStream(); onCancel(); }} style={{ background: 'transparent', color: '#fff', border: 'none', fontSize: 15, padding: '8px 0', textAlign: 'left' }}>Cancel</button>
-                  <label style={{ color: '#fff', fontSize: 12, opacity: 0.8 }}>Gallery<input type="file" accept="image/*" hidden onChange={e => { if (e.target.files[0]) { stopStream(); onPick(e.target.files[0]); } }} /></label>
+                  <label style={{ color: '#fff', fontSize: 12, opacity: 0.8 }}>Gallery<input type="file" accept="image/*" multiple={!!onSnap} hidden onChange={e => { if (e.target.files[0]) { stopStream(); onPick(e.target.files[0], [...e.target.files]); } }} /></label>
+                  {onMore && <button onClick={() => { stopStream(); onMore(); }} style={{ background: 'transparent', color: '#fff', border: 'none', fontSize: 12, opacity: 0.8, padding: 0, textAlign: 'left' }}>PDF, by hand...</button>}
                 </div>
                 <button onClick={capture} disabled={!ready || busy} style={{ width: 72, height: 72, borderRadius: 36, background: '#fff', border: '4px solid rgba(255,255,255,0.4)', opacity: ready && !busy ? 1 : 0.4 }} />
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'flex-end', minWidth: 74 }}>
@@ -1151,7 +1344,7 @@
     }
 
     // ---------- Crop editor: pinch-zoom, draggable corners and edges, snap to detected lines ----------
-    function CropEditor({ canvas, onDone, onRetake, enhanceDefault }) {
+    function CropEditor({ retakeLabel = 'Retake', canvas, onDone, onRetake, enhanceDefault }) {
       const [det, setDet] = useState(null);
       const [quad, setQuad] = useState(null);
       const [preview, setPreview] = useState(null);
@@ -1239,7 +1432,7 @@
       return (
         <div className="sheet" style={{ background: '#111', color: '#fff', display: 'flex', flexDirection: 'column' }}>
           <div style={{ padding: 'calc(10px + var(--safe-t)) 16px 6px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-            <button onClick={onRetake} style={{ background: 'none', border: 'none', color: '#fff', fontSize: 15 }}>Retake</button>
+            <button onClick={onRetake} style={{ background: 'none', border: 'none', color: '#fff', fontSize: 15 }}>{retakeLabel}</button>
             <div style={{ fontSize: 12, opacity: 0.8, textAlign: 'center' }}>{det && det.detected ? 'Edges found. Drag corners or edges.' : 'Drag the corners or edges to the paper.'}<br /><span style={{ opacity: 0.7 }}>{dims} · pinch to zoom, pan away from the screen edge</span></div>
             <div className="row" style={{ gap: 4 }}>
               {det && det.quad && <button onClick={redetect} style={{ background: 'none', border: 'none', color: '#fff', fontSize: 13, opacity: 0.8 }}>Auto</button>}
@@ -1300,8 +1493,10 @@
     const mergeReceipts = async (keep, drop) => {
       const has = (v) => v !== null && v !== undefined && v !== '';
       const merged = { ...keep };
-      for (const k of ['items', 'merchant', 'date', 'total', 'category', 'currency', 'receiptNo', 'accountNo']) if (!has(keep[k]) && has(drop[k])) merged[k] = drop[k];
+      for (const k of ['items', 'merchant', 'date', 'total', 'category', 'currency', 'receiptNo', 'accountNo', 'warrantyEnd', 'claim']) if (!has(keep[k]) && has(drop[k])) merged[k] = drop[k];
+      merged.gst = keep.gstIncluded ? keep.gst : drop.gst;
       merged.gstIncluded = !!(keep.gstIncluded || drop.gstIncluded);
+      merged.originals = [...(keep.originals || []), ...(drop.originals || [])];
       merged.tags = Array.from(new Set([...(keep.tags || []), ...(drop.tags || [])]));
       merged.comments = [keep.comments, drop.comments].filter(Boolean).filter((c, i, arr) => arr.indexOf(c) === i).join('\n');
       merged.pages = Array.from(new Set([...(keep.pages || []), ...(drop.pages || [])]));
@@ -1313,7 +1508,7 @@
       await dbPut('receipts', merged); await dbDel('receipts', drop.id);
       return merged;
     };
-    const deleteReceiptFully = async (r) => { for (const id of r.pages || []) await dbDel('images', id); await dbDel('receipts', r.id); };
+    const deleteReceiptFully = async (r) => { for (const id of [...(r.pages || []), ...rawIds(r)]) await dbDel('images', id); await dbDel('receipts', r.id); };
     function DupCard({ r, cats, label, onView, onEdit, onReread, reading, busyAny }) {
       const col = catColour(r.category, cats);
       return (
@@ -1409,11 +1604,12 @@
     }
 
     // ---------- Bulk re-read review: old vs proposed, one receipt at a time ----------
-    const FIELDS = [['items', 'Item'], ['merchant', 'Merchant'], ['date', 'Date'], ['total', 'Total'], ['gstIncluded', 'GST'], ['category', 'Category'], ['tags', 'Tags'], ['receiptNo', 'Receipt no.'], ['accountNo', 'Account no.'], ['comments', 'Comments']];
-    const showVal = (k, v, cur) => { if (k === 'date') return fmtDate(v) || ''; if (k === 'total') return fmtMoney(v, cur) || ''; if (k === 'gstIncluded') return v ? 'Included' : 'Not included'; if (k === 'tags') return (v || []).map(t => '#' + t).join(' '); return v || ''; };
+    const FIELDS = [['items', 'Item'], ['merchant', 'Merchant'], ['date', 'Date'], ['total', 'Total'], ['gstIncluded', 'GST'], ['gst', 'GST amount'], ['category', 'Category'], ['tags', 'Tags'], ['receiptNo', 'Receipt no.'], ['accountNo', 'Account no.'], ['comments', 'Comments']];
+    const showVal = (k, v, cur) => { if (k === 'date') return fmtDate(v) || ''; if (k === 'total' || k === 'gst') return fmtMoney(v, cur) || ''; if (k === 'gstIncluded') return v ? 'Included' : 'Not included'; if (k === 'tags') return (v || []).map(t => '#' + t).join(' '); return v || ''; };
     const sameVal = (k, a, b) => {
       if (k === 'tags') return (a || []).join('|') === (b || []).join('|');
       if (k === 'gstIncluded') return !!a === !!b;
+      if (k === 'gst') return (isNum(a) ? (+a).toFixed(2) : '') === (isNum(b) ? (+b).toFixed(2) : '');
       if (k === 'total') { const ea = a === null || a === undefined || a === '', eb = b === null || b === undefined || b === ''; return ea && eb ? true : (!ea && !eb && Math.abs(+a - +b) < 0.005); }
       return (a || '') === (b || '');
     };
@@ -1459,8 +1655,40 @@
       );
     }
 
+    // ---------- Snap flow: every shot is saved as its own receipt and the camera stays open ----------
+    function SnapFlow({ settings, setSettings, onFiles, onMore, onClose }) {
+      const [last, setLast] = useState(null); // { id, pages }: the receipt a further page can still join
+      const [addPage, setAddPage] = useState(false); const [count, setCount] = useState(0);
+      const idle = useRef(null);
+      const settle = () => { clearTimeout(idle.current); setLast(null); setAddPage(false); reader.releaseAll(); };
+      useEffect(() => () => { clearTimeout(idle.current); reader.releaseAll(); }, []);
+      const onSnap = async (canvas) => {
+        clearTimeout(idle.current);
+        const blob = await canvasToBlob(canvas, 0.9); canvas.width = 0; canvas.height = 0;
+        if (addPage && last) {
+          const raw = uid(); await tx('images', 'readwrite', (s) => s.put({ id: raw, blob }));
+          const r = await reader.patch(last.id, (cur) => ({ ...cur, originals: [...(cur.originals || []), { raw, page: null }], updatedAt: new Date().toISOString() }));
+          if (!r) throw new Error('the receipt is gone');
+          setLast({ id: last.id, pages: last.pages + 1 });
+        } else { const r = await createQueued({ raws: [blob], hold: true }); setLast({ id: r.id, pages: 1 }); setCount(n => n + 1); }
+        setAddPage(false);
+        idle.current = setTimeout(settle, 10000); // phone put down with the camera open: start reading anyway
+      };
+      crumb('snap');
+      const footer = (last || count > 0) && (
+        <div style={{ background: '#000', color: '#fff', padding: '8px 16px 0', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 13 }}>
+          <span>{addPage ? 'Next photo joins the last receipt' : `${count} receipt${count === 1 ? '' : 's'} saved${last && last.pages > 1 ? ` (last has ${last.pages} pages)` : ''}`}</span>
+          <span className="row" style={{ gap: 6 }}>
+            {last && <button className="chip btn" onClick={() => { clearTimeout(idle.current); if (addPage) idle.current = setTimeout(settle, 10000); setAddPage(!addPage); }}>{addPage ? 'New receipt instead' : '+ Page'}</button>}
+            <button className="chip btn on" onClick={onClose}>Done</button>
+          </span>
+        </div>
+      );
+      return <InAppCamera pageNo={addPage && last ? last.pages + 1 : ''} footer={footer} onSnap={onSnap} onMore={onMore} onPick={(f, all) => onFiles(all || [f])} onCancel={onClose} settings={settings} setSettings={setSettings} />;
+    }
+
     // ---------- Capture flow: camera -> crop -> (more pages) -> extract -> review form ----------
-    function CaptureFlow({ settings, setSettings, onSaved, onCancel, existing, receipts }) {
+    function CaptureFlow({ onFiles, settings, setSettings, onSaved, onCancel, existing, receipts }) {
       // existing: receipt being edited to add pages to (optional)
       const [stage, setStage] = useState('choose'); // choose | camera | crop | pages | extracting | review
       const readRun = useRef(0); // bumped when a read is abandoned, so a late answer cannot pull the screen back
@@ -1518,9 +1746,10 @@
           <div className="topbar"><button className="btn" onClick={onCancel}>Cancel</button><h1 style={{ fontSize: 18 }}>New receipt</h1><span style={{ width: 70 }} /></div>
           <div style={{ padding: '8px 12px', display: 'flex', flexDirection: 'column', gap: 10 }}>
             {pages.length > 0 && <button className="btn wide" style={{ padding: 16 }} onClick={() => setStage('pages')}>Continue with {pages.length} page{pages.length === 1 ? '' : 's'}</button>}
-            <button className="btn primary wide" style={{ padding: 16 }} onClick={() => setStage('camera')}>Take a photo</button>
+            <button className="btn primary wide" style={{ padding: 16 }} onClick={() => setStage('camera')}>Take a photo and adjust the crop</button>
             <button className="btn wide" style={{ padding: 16 }} onClick={() => fileRef.current && fileRef.current.click()}>Choose from gallery</button>
             <input ref={fileRef} type="file" accept="image/*" hidden onChange={e => e.target.files[0] && onPick(e.target.files[0])} />
+            <label className="btn wide" style={{ padding: 16, textAlign: 'center' }}>Choose a PDF<input type="file" accept="application/pdf,.pdf" multiple hidden onChange={e => e.target.files.length && onFiles([...e.target.files])} /></label>
             <button className="btn wide" style={{ padding: 16 }} onClick={skipExtract}>No image, enter details</button>
             <div className="small muted" style={{ textAlign: 'center' }}>Pages can be added later from the receipt.</div>
           </div>
@@ -1594,17 +1823,25 @@
       const [r, setR] = useState(draft);
       const [saving, setSaving] = useState(false);
       const [armed, setArmed] = useState(false);
-      const set = (k, v) => setR(x => ({ ...x, [k]: v, unsure: (x.unsure || []).filter(f => f !== k) }));
+      const sure = (k) => setR(x => ({ ...x, unsure: (x.unsure || []).filter(f => f !== k) }));
+      const set = (k, v) => setR(x => {
+        const n = { ...x, [k]: v, unsure: (x.unsure || []).filter(f => f !== k) };
+        // GST follows the total until it is a printed or typed amount of its own
+        if (k === 'total' && x.gstIncluded && (!isNum(x.gst) || Math.abs(+x.gst - gstOf(x.total)) < 0.005)) n.gst = gstOf(v);
+        if (k === 'gstIncluded') { n.gst = v ? gstOf(x.total) : null; n.unsure = n.unsure.filter(f => f !== 'gst'); }
+        if (k === 'tags' && v.some(isClaimTag) && !(x.tags || []).some(isClaimTag) && !x.claim) n.claim = 'owed';
+        return n;
+      });
       const unsure = (k) => (r.unsure || []).includes(k);
       const addCat = (c) => { if (!settings.categories.includes(c)) setSettings(s => ({ ...s, categories: [...s.categories, c] })); };
       const addTag = (t) => { if (!settings.tags.includes(t)) setSettings(s => ({ ...s, tags: [...s.tags, t] })); };
       const doSave = async () => {
         setSaving(true);
-        const out = { ...r, total: r.total === '' ? null : +r.total, gst: r.gstIncluded ? gstOf(r.total) : null, needsReview: (r.unsure || []).length > 0 };
+        const out = { ...r, total: r.total === '' ? null : +r.total, gst: gstFor(r), needsReview: (r.unsure || []).length > 0 };
         try { await onSave(out); } catch (e) { setSaving(false); alert('Save failed: ' + e.message); }
       };
       useEffect(() => { if (!armed) return; const t = setTimeout(() => setArmed(false), 3000); return () => clearTimeout(t); }, [armed]);
-      const Note = ({ k }) => unsure(k) ? <div className="unsure-note">Check this</div> : null;
+      const Note = ({ k }) => unsure(k) ? <div className="unsure-note row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 4 }}>Check this<button type="button" className="chip btn" onClick={() => sure(k)}>Looks right</button></div> : null;
       return (
         <div className="sheet">
           <div className="topbar"><button className="btn" onClick={onCancel}>Back</button><h1 style={{ fontSize: 18 }}>{title}</h1><button className="btn primary" onClick={doSave} disabled={saving}>{saving ? '...' : 'Save'}</button></div>
@@ -1630,9 +1867,10 @@
             </div>
             <div className="field">
               <label className="row" style={{ justifyContent: 'space-between', textTransform: 'none', letterSpacing: 0, fontSize: 15, fontWeight: 500, color: 'var(--ink)', cursor: 'pointer' }}>
-                <span>GST included{r.gstIncluded && r.total !== '' ? <span className="muted small"> ({fmtMoney(gstOf(r.total), r.currency)})</span> : null}</span>
+                <span>GST included</span>
                 <input type="checkbox" checked={!!r.gstIncluded} onChange={e => set('gstIncluded', e.target.checked)} style={{ width: 22, height: 22 }} />
               </label>
+              {r.gstIncluded && <div className={unsure('gst') ? 'field unsure' : ''} style={{ marginTop: 6 }}><div className="row"><span className="small muted grow">GST amount, as printed</span><input type="number" inputMode="decimal" step="0.01" aria-label="GST amount" value={r.gst ?? ''} onChange={e => set('gst', e.target.value)} placeholder={String(gstOf(r.total) ?? '')} style={{ width: 130 }} /></div><Note k="gst" /></div>}
             </div>
             <div className={'field' + (unsure('category') ? ' unsure' : '')}>
               <label>Category (pick one)</label>
@@ -1643,6 +1881,15 @@
               <label>Tags (pick any)</label>
               <ChipPicker multi options={settings.tags} value={r.tags} onChange={v => set('tags', v)} onAdd={addTag} addLabel="New tag" />
             </div>
+            {(r.warrantyEnd || (r.tags || []).some(isWarrantyTag)) && <div className="field">
+              <label>Warranty ends</label>
+              <DateField value={r.warrantyEnd || ''} onChange={v => set('warrantyEnd', v)} />
+              {r.date && <div className="chips" style={{ marginTop: 6 }}>{[1, 2, 3, 5, 10].map(y => <button key={y} type="button" className={'chip btn' + (r.warrantyEnd === addMonths(r.date, y * 12) ? ' on' : '')} onClick={() => set('warrantyEnd', addMonths(r.date, y * 12))}>{y} year{y === 1 ? '' : 's'}</button>)}</div>}
+            </div>}
+            {isClaim(r) && <div className="field">
+              <label>Reimbursement</label>
+              <div className="seg">{Object.entries(CLAIM_LABEL).map(([k, l]) => <button key={k} type="button" className={r.claim === k ? 'on' : ''} onClick={() => set('claim', k)}>{l}</button>)}</div>
+            </div>}
             <div className="row">
               <div className="field grow"><label>Receipt or invoice no.</label><input value={r.receiptNo || ''} onChange={e => set('receiptNo', e.target.value)} placeholder="This document only" /></div>
               <div className="field grow"><label>Account no.</label><input value={r.accountNo || ''} onChange={e => set('accountNo', e.target.value)} placeholder="Repeats every bill" /></div>
@@ -1703,12 +1950,29 @@
         return () => urls.forEach(u => URL.revokeObjectURL(u));
       }, [receipt.pages]);
       const save = async (rec) => { // pages and thumb come from the live receipt: the form's copy is from when it opened, and a page may have gone since
-        const full = { ...receipt, ...rec, pages: receipt.pages, thumb: receipt.thumb, updatedAt: new Date().toISOString() }; await dbPut('receipts', full); onChanged(full); setEditing(false); setEditDraft(null); };
+        const full = { ...receipt, ...rec, pages: receipt.pages, thumb: receipt.thumb, originals: receipt.originals, readState: null, readError: '', updatedAt: new Date().toISOString() };
+        if (!full.needsReview) { await dropOriginals(full); full.originals = []; } // checked, so the uncropped photo has done its job
+        await dbPut('receipts', full); onChanged(full); setEditing(false); setEditDraft(null); };
       const endAdding = () => { setAdding(false); if (editDraft) setEditing(true); };
       useEffect(() => { (async () => { const first = (receipt.pages || [])[0]; if (!first && receipt.thumb) { const full = { ...receipt, thumb: null }; await dbPut('receipts', full); onChanged(full); } else if (first && !receipt.thumb) { const b = await dbGetImageBlob(first); if (b) { const full = { ...receipt, thumb: await makeThumb(b) }; await dbPut('receipts', full); onChanged(full); } } })(); }, [receipt.pages]);
-      const del = async () => { for (const id of receipt.pages || []) await dbDel('images', id); await dbDel('receipts', receipt.id); onDeleted(receipt.id); };
-      const removePage = async (id) => { await dbDel('images', id); const rest = (receipt.pages || []).filter(p => p !== id); const full = { ...receipt, pages: rest, thumb: (receipt.pages || [])[0] === id ? null : receipt.thumb, updatedAt: new Date().toISOString() }; await dbPut('receipts', full); onChanged(full); };
+      const looksRight = async () => { await save({ unsure: [], needsReview: false }); onClose(); };
+      const setClaim = async (claim) => { const full = { ...receipt, claim, updatedAt: new Date().toISOString() }; await dbPut('receipts', full); onChanged(full); };
+      const rawOf = (pid) => (receipt.originals || []).find(o => o.page === pid);
+      const [recrop, setRecrop] = useState(null); // { page, canvas }
+      useBack(!!recrop, () => setRecrop(null));
+      const openRecrop = async (pid) => { const o = rawOf(pid); const b = o && await dbGetImageBlob(o.raw); if (!b) { alert('The original photo is no longer on this phone.'); return; } setRecrop({ page: pid, canvas: await blobToCanvas(b, 3200) }); };
+      const recropDone = async (blob) => {
+        // a new id, because Drive already has a file under the old one
+        const id = uid(), old = recrop.page; await dbPut('images', { id, blob });
+        const thumb = receipt.pages[0] === old ? await makeThumb(blob) : receipt.thumb;
+        const r = await reader.patch(receipt.id, (cur) => ({ ...cur, thumb, pages: cur.pages.map(p => p === old ? id : p), originals: (cur.originals || []).map(o => o.page === old ? { ...o, page: id } : o), updatedAt: new Date().toISOString() }));
+        await dbDel('images', old); setRecrop(null);
+        if (r && (r.needsReview || r.readState)) reader.requeue(r.id); // still unchecked: read it again from the better crop
+      };
+      const del = async () => { await deleteReceiptFully(receipt); onDeleted(receipt.id); };
+      const removePage = async (id) => { await dbDel('images', id); const gone = rawOf(id); if (gone) await dbDel('images', gone.raw); const rest = (receipt.pages || []).filter(p => p !== id); const full = { ...receipt, pages: rest, originals: (receipt.originals || []).filter(o => o.page !== id), thumb: (receipt.pages || [])[0] === id ? null : receipt.thumb, updatedAt: new Date().toISOString() }; await dbPut('receipts', full); onChanged(full); };
       const addPageDone = async (blob) => { const id = uid(); await dbPut('images', { id, blob }); const full = { ...receipt, pages: [...(receipt.pages || []), id], updatedAt: new Date().toISOString() }; await dbPut('receipts', full); onChanged(full); endAdding(); };
+      if (recrop) return <CropEditor canvas={recrop.canvas} enhanceDefault={settings.enhanceDefault} onDone={recropDone} onRetake={() => setRecrop(null)} retakeLabel="Cancel" />;
       if (adding) return <AddPageFlow settings={settings} setSettings={setSettings} onDone={addPageDone} onCancel={endAdding} />;
       if (rescan) return <ReceiptForm key={'rescan-' + receipt.id + '-' + rescan.stamp} draft={{ ...rescan, total: rescan.total ?? '' }} pages={pages} settings={settings} setSettings={setSettings} onSave={async (rec) => { await save(rec); setRescan(null); }} onCancel={() => setRescan(null)} title="Check the AI re-analysis" />;
       if (editing) return <ReceiptForm key={'edit-' + receipt.id} draft={editDraft || { ...receipt, total: receipt.total ?? '', gstIncluded: !!receipt.gstIncluded, tags: receipt.tags || [] }} pages={pages} settings={settings} setSettings={setSettings} onSave={save} onCancel={() => { setEditing(false); setEditDraft(null); }} onRemovePage={removePage} onAddPage={(typed) => { setEditDraft(typed); setEditing(false); setAdding(true); }} title="Edit receipt" onDelete={del} />;
@@ -1717,7 +1981,9 @@
         <div className="sheet">
           {viewer !== null && <ImageViewer urls={pages.map(p => p.url)} names={pages.map((p, i) => pageFileName(receipt, i, p.id))} start={viewer} onClose={() => setViewer(null)} />}
           <div className="topbar"><button className="btn" onClick={onClose}>Back</button><h1 style={{ fontSize: 18 }}>Receipt</h1><button className="btn" onClick={() => setEditing(true)}>Edit</button></div>
-          {receipt.needsReview && <div className="banner" style={{ background: 'var(--amber-soft)', color: 'var(--amber)' }}>Some fields were unsure when this was read. Open Edit to confirm them.</div>}
+          {receipt.readState === 'queued' && <div className="banner info">Waiting to be read. You can leave this page.</div>}
+          {receipt.readState === 'failed' && <div className="banner err"><div>Could not be read. {receipt.readError}</div><div className="row" style={{ marginTop: 8 }}><button className="chip btn" onClick={() => reader.requeue(receipt.id)}>Try again</button><button className="chip btn" onClick={() => setEditing(true)}>Fill in by hand</button></div></div>}
+          {receipt.needsReview && receipt.readState !== 'failed' && <div className="banner" style={{ background: 'var(--amber-soft)', color: 'var(--amber)' }}><div>{(receipt.unsure || []).length ? `Check the ${receipt.unsure.map(k => FIELD_LABEL[k] || k).join(', ')}.` : 'Some details need a check.'}</div><div className="row" style={{ marginTop: 8 }}><button className="chip btn on" onClick={looksRight}>Looks right</button><button className="chip btn" onClick={() => setEditing(true)}>Edit</button></div></div>}
           <div className="card">
             <div className="row" style={{ alignItems: 'flex-start', justifyContent: 'space-between' }}>
               <div className="grow">
@@ -1731,17 +1997,19 @@
               {(receipt.tags || []).map(t => <span key={t} className="chip tag">#{t}</span>)}
             </div>
             <div className="kv" style={{ marginTop: 12 }}>
-              <span className="k">GST</span><span>{receipt.gstIncluded ? `Included, ${fmtMoney(gstOf(receipt.total), receipt.currency)}` : 'Not included'}</span>
+              <span className="k">GST</span><span>{receipt.gstIncluded ? `Included, ${fmtMoney(gstFor(receipt), receipt.currency)}` : 'Not included'}</span>
+              {receipt.warrantyEnd && <><span className="k">Warranty</span><span>{receipt.warrantyEnd < todayISO() ? 'Ended' : 'Until'} {fmtDate(receipt.warrantyEnd)}{receipt.warrantyEnd < todayISO() ? '' : `, ${timeLeft(receipt.warrantyEnd)}`}</span></>}
               {receipt.receiptNo && <><span className="k">Receipt no.</span><span style={{ fontFamily: 'monospace' }}>{receipt.receiptNo}</span></>}
               {receipt.accountNo && <><span className="k">Account no.</span><span style={{ fontFamily: 'monospace' }}>{receipt.accountNo}</span></>}
               {receipt.comments && <><span className="k">Comments</span><span style={{ whiteSpace: 'pre-wrap' }}>{receipt.comments}</span></>}
               <span className="k">Added</span><span>{fmtDate((receipt.createdAt || '').slice(0, 10))}</span>
             </div>
           </div>
+          {isClaim(receipt) && <div className="card"><div className="flabel" style={{ marginBottom: 6 }}>Reimbursement</div><div className="seg">{Object.entries(CLAIM_LABEL).map(([k, l]) => <button key={k} className={receipt.claim === k ? 'on' : ''} onClick={() => setClaim(k)}>{l}</button>)}</div></div>}
           {readErr && <div className="banner err" onClick={() => setReadErr(null)}>{readErr}</div>}
           <div className="section-h"><span>{pages.length ? `Pages (${pages.length})` : 'No image yet'}</span><div className="row" style={{ gap: 6 }}>{pages.length > 0 && <button className="chip btn" disabled={reading} onClick={reread}>{reading ? 'AI reading...' : 'AI re-analyse'}</button>}<button className="chip btn" onClick={() => setAdding(true)}>+ Add page</button></div></div>
           <div style={{ padding: '0 12px', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-            {pages.map((p, i) => <img key={p.id} src={p.url} onClick={() => setViewer(i)} style={{ width: '100%', borderRadius: 10, border: '1px solid var(--line)', background: '#fff' }} />)}
+            {pages.map((p, i) => <div key={p.id}><img src={p.url} onClick={() => setViewer(i)} style={{ width: '100%', borderRadius: 10, border: '1px solid var(--line)', background: '#fff' }} />{rawOf(p.id) && <button className="chip btn" style={{ marginTop: 4 }} onClick={() => openRecrop(p.id)}>Fix crop</button>}</div>)}
           </div>
         </div>
       );
@@ -1755,8 +2023,8 @@
     }
 
     // ---------- List with filter and sort ----------
-    const EMPTY_FILTER = { sort: 'date_desc', from: '', to: '', cats: [], tags: [], review: false };
-    const filterCount = (f) => (f.from ? 1 : 0) + (f.to ? 1 : 0) + f.cats.length + f.tags.length + (f.review ? 1 : 0);
+    const EMPTY_FILTER = { sort: 'date_desc', from: '', to: '', cats: [], tags: [], review: false, view: '' };
+    const filterCount = (f) => (f.from ? 1 : 0) + (f.to ? 1 : 0) + f.cats.length + f.tags.length + (f.review ? 1 : 0) + (f.view ? 1 : 0);
     function ReceiptRow({ r, cats, onOpen, selectable, selected }) {
       const col = catColour(r.category, cats);
       return (
@@ -1765,14 +2033,17 @@
           {r.thumb ? <img className="thumb" src={r.thumb} /> : <div className="thumb" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 10, color: 'var(--muted)' }}>no image</div>}
           <div className="grow">
             <div className="row" style={{ justifyContent: 'space-between', alignItems: 'flex-start' }}>
-              <div style={{ fontWeight: 600, lineHeight: 1.25 }}>{r.items || r.merchant || 'Receipt'}</div>
+              <div style={{ fontWeight: 600, lineHeight: 1.25 }}>{r.items || r.merchant || (r.readState === 'queued' ? 'New receipt' : 'Receipt')}</div>
               <div className="amt" style={{ whiteSpace: 'nowrap' }}>{fmtMoney(r.total, r.currency)}</div>
             </div>
             <div className="small muted">{r.items ? (r.merchant || 'Unknown merchant') + ' · ' : ''}{fmtDate(r.date)}</div>
             <div className="chips" style={{ marginTop: 5 }}>
               {r.category && <span className="chip" style={{ background: col + '22', color: col }}>{r.category}</span>}
               {(r.tags || []).map(t => <span key={t} className="chip tag">#{t}</span>)}
-              {r.needsReview && <span className="chip warn">Check</span>}
+              {r.readState === 'queued' && <span className="chip" style={{ background: '#eee', color: '#555' }}>Waiting to be read</span>}
+              {r.needsReview && <span className="chip warn">{r.readState === 'failed' ? 'Not read' : 'Check'}</span>}
+              {isClaim(r) && r.claim && <span className={'chip' + (r.claim === 'owed' ? ' warn' : '')}>{CLAIM_LABEL[r.claim]}</span>}
+              {r.warrantyEnd && r.warrantyEnd >= todayISO() && <span className="chip">Warranty: {timeLeft(r.warrantyEnd)}</span>}
               {(r.pages || []).length > 1 && <span className="chip" style={{ background: '#eee', color: '#555' }}>{r.pages.length} pages</span>}
             </div>
           </div>
@@ -1787,23 +2058,36 @@
         if (f.cats.length) list = list.filter(r => f.cats.includes(r.category));
         if (f.tags.length) list = list.filter(r => f.tags.some(t => (r.tags || []).includes(t)));
         if (f.review) list = list.filter(r => r.needsReview);
+        if (f.view === 'warranty') list = list.filter(r => r.warrantyEnd && r.warrantyEnd >= todayISO());
+        else if (f.view) list = list.filter(r => isClaim(r) && (r.claim || 'unset') === f.view);
         if (f.from) list = list.filter(r => (r.date || '') >= f.from);
         if (f.to) list = list.filter(r => (r.date || '') <= f.to);
         if (q.trim()) { const s = q.trim().toLowerCase(); list = list.filter(r => [r.merchant, r.items, r.comments, r.category, r.receiptNo, r.accountNo, (r.tags || []).join(' '), String(r.total)].join(' ').toLowerCase().includes(s)); }
         const byDate = (a, b) => (a.date || '').localeCompare(b.date || '') || (a.createdAt || '').localeCompare(b.createdAt || '');
-        if (f.sort === 'date_asc') list.sort(byDate);
+        if (f.view === 'warranty') list.sort((a, b) => a.warrantyEnd.localeCompare(b.warrantyEnd)); // first to run out on top
+        else if (f.sort === 'date_asc') list.sort(byDate);
         else if (f.sort === 'amount_desc') list.sort((a, b) => (+b.total || 0) - (+a.total || 0));
         else if (f.sort === 'amount_asc') list.sort((a, b) => (+a.total || 0) - (+b.total || 0));
         else list.sort((a, b) => byDate(b, a));
         return list;
-      }, [receipts, f.cats, f.tags, f.review, f.from, f.to, f.sort, q]);
+      }, [receipts, f.cats, f.tags, f.review, f.view, f.from, f.to, f.sort, q]);
       const total = shown.reduce((s, r) => s + (+r.total || 0), 0);
-      const grouped = f.sort === 'date_desc' || f.sort === 'date_asc';
+      const grouped = f.view !== 'warranty' && (f.sort === 'date_desc' || f.sort === 'date_asc');
       const groups = useMemo(() => { if (!grouped) return [{ key: 'all', label: null, items: shown, sum: total }]; const g = []; let cur = null; for (const r of shown) { const k = (r.date || '').slice(0, 7); if (!cur || cur.key !== k) { cur = { key: k, label: r.date ? monthLabel(r.date.slice(0, 7) + '-01') : 'Unknown date', items: [], sum: 0 }; g.push(cur); } cur.items.push(r); cur.sum += (+r.total || 0); } return g; }, [shown, grouped]);
       const reviewCount = receipts.filter(r => r.needsReview).length;
       const n = filterCount(f);
       const toggleIn = (key, v) => setFilter({ ...f, [key]: f[key].includes(v) ? f[key].filter(x => x !== v) : [...f[key], v] });
-      const sortLabel = { date_desc: 'Newest first', date_asc: 'Oldest first', amount_desc: 'Largest first', amount_asc: 'Smallest first' }[f.sort];
+      const track = useMemo(() => {
+        const sum = (l) => fmtMoney(l.reduce((s, r) => s + (+r.total || 0), 0), settings.currency); const claims = receipts.filter(isClaim); const by = (k) => claims.filter(r => (r.claim || 'unset') === k);
+        const live = receipts.filter(r => r.warrantyEnd && r.warrantyEnd >= todayISO()); const soon = live.map(r => r.warrantyEnd).sort()[0]; const out = [];
+        if (by('owed').length) out.push(['owed', 'To claim', sum(by('owed')), by('owed').length]);
+        if (by('claimed').length) out.push(['claimed', 'Waiting on', sum(by('claimed')), by('claimed').length]);
+        if (by('unset').length) out.push(['unset', 'Claim status not set', sum(by('unset')), by('unset').length]);
+        if (live.length) out.push(['warranty', 'Under warranty', 'next: ' + timeLeft(soon), live.length]);
+        return out;
+      }, [receipts, settings.currency]);
+      const VIEW_LABEL = { owed: 'To claim', claimed: 'Waiting on', unset: 'Claim status not set', warranty: 'Under warranty' };
+      const sortLabel = f.view === 'warranty' ? 'Ending first' : { date_desc: 'Newest first', date_asc: 'Oldest first', amount_desc: 'Largest first', amount_asc: 'Smallest first' }[f.sort];
       return (
         <>
           <div className="row" style={{ padding: '0 12px 8px', gap: 8 }}>
@@ -1839,12 +2123,16 @@
               </div>
             </div>
           )}
+          {!panel && !f.view && track.length > 0 && (
+            <div className="filters">{track.map(([k, label, detail, num]) => <button key={k} className="card" style={{ margin: 0, padding: '8px 12px', textAlign: 'left', flexShrink: 0 }} onClick={() => setFilter({ ...EMPTY_FILTER, sort: f.sort, view: k })}><div className="small muted">{label} ({num})</div><div className="amt">{detail}</div></button>)}</div>
+          )}
           {!panel && n > 0 && (
             <div className="filters">
               {f.from && <button className="chip btn on" onClick={() => setFilter({ ...f, from: '' })}>from {fmtDate(f.from)} x</button>}
               {f.to && <button className="chip btn on" onClick={() => setFilter({ ...f, to: '' })}>to {fmtDate(f.to)} x</button>}
               {f.cats.map(c => <button key={c} className="chip btn on" onClick={() => toggleIn('cats', c)}>{c} x</button>)}
               {f.tags.map(t => <button key={t} className="chip btn on" onClick={() => toggleIn('tags', t)}>#{t} x</button>)}
+              {f.view && <button className="chip btn on" onClick={() => setFilter({ ...f, view: '' })}>{VIEW_LABEL[f.view]} x</button>}
               {f.review && <button className="chip btn on" onClick={() => setFilter({ ...f, review: false })}>Needs check x</button>}
             </div>
           )}
@@ -1958,7 +2246,7 @@
           <div className="section-h"><span>Claude API key</span></div>
           <div className="card">
             <div className="small muted" style={{ marginBottom: 8 }}>Used to read receipts. Get a key at console.anthropic.com. Stored only on this device.</div>
-            <div className="row"><input className="grow" type="password" style={{ padding: '10px', borderRadius: 8, border: '1px solid var(--line)' }} placeholder="sk-ant-..." value={keyDraft} onChange={e => setKeyDraft(e.target.value)} /><button className="btn" onClick={() => { setSettings(s => ({ ...s, apiKey: keyDraft.trim() })); note('ok', 'API key saved.'); }}>Save</button></div>
+            <div className="row"><input className="grow" type="password" style={{ padding: '10px', borderRadius: 8, border: '1px solid var(--line)' }} placeholder="sk-ant-..." value={keyDraft} onChange={e => setKeyDraft(e.target.value)} /><button className="btn" onClick={() => { setSettings(s => ({ ...s, apiKey: keyDraft.trim() })); note('ok', 'API key saved.'); setTimeout(() => reader.run(), 300); }}>Save</button></div>
             <div className="small muted" style={{ marginTop: 6 }}>{settings.apiKey ? 'Key is set.' : 'No key set. Receipts can still be entered by hand.'}</div>
           </div>
 
@@ -2062,10 +2350,36 @@
       const reload = useCallback(async () => { try { const all = await dbGetAll('receipts'); setReceipts(all); } catch (e) { console.error(e); } setLoaded(true); }, []);
       useEffect(() => { reload(); }, []);
       useEffect(() => { if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {}); try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (_) {} }, []);
+      const [toast, setToast] = useState(null); // { kind, text }
+      const [read, setRead] = useState({ problem: '', reading: '' });
+      const [backup, setBackup] = useState({ error: null, last: null });
+      useEffect(() => driveSync.subscribe(setBackup), []);
+      useEffect(() => reader.subscribe(({ receipt, problem, reading }) => {
+        setRead({ problem, reading });
+        if (!receipt) return;
+        setReceipts(list => list.some(x => x.id === receipt.id) ? list.map(x => x.id === receipt.id ? receipt : x) : [...list, receipt]);
+        setOpen(o => o && o.id === receipt.id ? receipt : o);
+      }), []);
+      const addFiles = async (files) => {
+        setCapturing(false); setToast({ kind: 'info', text: files.length === 1 ? `Adding ${files[0].name || 'the file'}...` : `Adding ${files.length} files...` });
+        const { added, problems } = await ingestFiles(files);
+        setToast(problems.length ? { kind: 'err', text: (added ? `${added} added. ` : '') + problems.join(' ') } : null);
+      };
+      useEffect(() => { (async () => {
+        const shared = new URLSearchParams(window.location.search).get('shared');
+        if (shared) { try { history.replaceState(history.state, '', './'); } catch (_) {} }
+        try {
+          const waiting = await takeShared();
+          if (waiting.length) { await addFiles(waiting.map(w => w.file)); const c = await caches.open(SHARE_CACHE); for (const w of waiting) await c.delete(w.key); }
+          else if (shared) setToast({ kind: 'err', text: 'That app did not share a photo or PDF. Save the file, then share it from there.' });
+        } catch (e) { logError('share', e); setToast({ kind: 'err', text: 'The shared file could not be added.' }); }
+        try { await pruneOriginals(); } catch (e) { logError('prune', e); }
+        reader.run();
+      })(); }, []);
       const onSaved = (r, removedId) => { setReceipts(list => [...list.filter(x => x.id !== r.id && x.id !== removedId), r]); setCapturing(false); setOpen(r); };
       const [dupReview, setDupReview] = useState(false); const [dupReviewKey, setDupReviewKey] = useState(0);
       const openDupReview = () => { setDupReviewKey(k => k + 1); setDupReview(true); };
-      useBack(capturing, () => setCapturing(false));
+      useBack(!!capturing, () => setCapturing(false));
       useBack(!!open, () => setOpen(null));
       useBack(showSettings, () => setShowSettings(false));
       useBack(dupReview, () => setDupReview(false));
@@ -2099,13 +2413,17 @@
       const [review, setReview] = useState(null); // { items: [{before, after, status}], i }
       useBack(!!review, () => setReview(null));
       const applyProposal = async (item, full) => {
-        const saved = { ...full, updatedAt: new Date().toISOString() };
+        const saved = { ...full, readState: null, readError: '', updatedAt: new Date().toISOString() };
         await dbPut('receipts', saved); setReceipts(list => list.map(x => x.id === saved.id ? saved : x)); item.status = 'accepted'; item.after = saved;
       };
       const bulkDelete = async () => {
         const targets = receipts.filter(r => selected.has(r.id));
         for (const r of targets) await deleteReceiptFully(r);
         setReceipts(list => list.filter(x => !selected.has(x.id))); setSelected(new Set()); setSelecting(false);
+      };
+      const bulkClaim = async (claim) => {
+        for (const r of receipts) if (selected.has(r.id) && isClaim(r)) { const full = { ...r, claim, updatedAt: new Date().toISOString() }; await dbPut('receipts', full); setReceipts(list => list.map(x => x.id === full.id ? full : x)); }
+        setSelected(new Set()); setSelecting(false);
       };
       const [armDelete, setArmDelete] = useState(false);
       useEffect(() => { if (!armDelete) return; const t = setTimeout(() => setArmDelete(false), 3000); return () => clearTimeout(t); }, [armDelete]);
@@ -2114,10 +2432,13 @@
       const onList = !capturing && !open && !showSettings && !dupReview;
       useEffect(() => { if (onList && loaded) { const y = listScroll.current; requestAnimationFrame(() => window.scrollTo(0, y)); } }, [onList, loaded]);
       const dupPairs = useMemo(() => findDuplicates(receipts, settings.notDuplicates), [receipts, settings.notDuplicates]);
+      const waitingCount = receipts.filter(r => r.readState === 'queued').length, checkCount = receipts.filter(r => r.needsReview).length;
+      const waitingText = { no_key: `${waitingCount} saved, not read yet. Add your Claude key in Settings.`, key: `${waitingCount} saved, not read yet. Claude refused the API key.`, offline: `${waitingCount} saved. They will be read when you are online.`, retry: `${waitingCount} saved. Claude could not be reached; the app will try again.` }[read.problem] || `Reading ${waitingCount} receipt${waitingCount === 1 ? '' : 's'}...`;
       const onChanged = (r) => { setReceipts(list => list.map(x => x.id === r.id ? r : x)); setOpen(r); };
       const onDeleted = (id) => { setReceipts(list => list.filter(x => x.id !== id)); setOpen(null); };
       crumb(capturing ? 'capture' : open ? 'detail' : showSettings ? 'settings' : review ? 'bulk-review' : dupReview ? 'duplicates' : selecting ? 'select' : 'list');
-      if (capturing) return <CaptureFlow settings={settings} setSettings={setSettings} onSaved={onSaved} onCancel={() => setCapturing(false)} receipts={receipts} />;
+      if (capturing === 'snap') return <SnapFlow settings={settings} setSettings={setSettings} onFiles={addFiles} onMore={() => setCapturing('choose')} onClose={() => setCapturing(false)} />;
+      if (capturing) return <CaptureFlow onFiles={addFiles} settings={settings} setSettings={setSettings} onSaved={onSaved} onCancel={() => setCapturing(false)} receipts={receipts} />;
       if (review) return <BulkReview review={review} setReview={setReview} settings={settings} setSettings={setSettings} onApply={applyProposal} onDone={() => { setReview(null); setBulk(null); setSelecting(false); setSelected(new Set()); }} />;
       if (dupReview) return <DuplicateReview key={dupReviewKey} pairs={dupPairs} settings={settings} setSettings={setSettings} onResolved={() => reload()} onClose={() => setDupReview(false)} onEdited={(full) => setReceipts(list => list.map(x => x.id === full.id ? full : x))} />;
       if (open) return <ReceiptDetail receipt={open} settings={settings} setSettings={setSettings} onClose={() => setOpen(null)} onChanged={onChanged} onDeleted={onDeleted} />;
@@ -2139,22 +2460,29 @@
                   {bulk.errors.length > 0 && <div className="small muted" style={{ maxHeight: 60, overflow: 'auto' }}>{bulk.errors.join('\n')}</div>}
                 </>
               ) : (
+                <>
+                {receipts.some(r => selected.has(r.id) && isClaim(r)) && <div className="row" style={{ gap: 6 }}><span className="small muted grow">Mark reimbursable ones</span>{Object.entries(CLAIM_LABEL).map(([k, l]) => <button key={k} className="chip btn" onClick={() => bulkClaim(k)}>{l}</button>)}</div>}
                 <div className="row">
                   <button className="btn" onClick={() => { setSelecting(false); setSelected(new Set()); }}>Cancel</button>
                   <span className="grow small muted">{selected.size} selected</span>
                   <button className={'btn danger' + (armDelete ? ' armed' : '')} disabled={!selected.size} onClick={() => armDelete ? bulkDelete() : setArmDelete(true)}>{armDelete ? 'Confirm delete' : 'Delete'}</button>
                   <button className="btn primary" disabled={!selected.size} onClick={bulkReread}>AI re-analyse ({receipts.filter(r => selected.has(r.id) && (r.pages || []).length).length})</button>
                 </div>
+                </>
               )}
             </div>
           )}
+          {toast && <div className={'banner ' + toast.kind} onClick={() => setToast(null)}>{toast.text}</div>}
+          {backup.error && navigator.onLine !== false && <div className="banner err row" style={{ justifyContent: 'space-between' }}><span>Drive backup failed{backup.last ? `. Last good one: ${new Date(backup.last).toLocaleDateString('en-AU')}` : ''}. {backup.error}</span><button className="chip btn" disabled={backup.busy} onClick={() => driveSync.run()}>{backup.busy ? 'Trying...' : 'Retry'}</button></div>}
+          {waitingCount > 0 && <div className="banner info row" style={{ justifyContent: 'space-between' }}><span>{waitingText}</span>{read.problem === 'no_key' || read.problem === 'key' ? <button className="chip btn" onClick={() => setShowSettings(true)}>Settings</button> : read.problem ? <button className="chip btn" onClick={() => reader.run()}>Try now</button> : null}</div>}
+          {checkCount > 0 && !selecting && !filter.review && <div className="banner row" style={{ background: 'var(--amber-soft)', color: 'var(--amber)', justifyContent: 'space-between' }}><span>{checkCount} to check</span><button className="chip btn" onClick={() => setFilter({ ...EMPTY_FILTER, review: true })}>Check</button></div>}
           {loaded && dupPairs.length > 0 && <div className="banner" style={{ background: 'var(--amber-soft)', color: 'var(--amber)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}><span>{dupPairs.length} possible duplicate{dupPairs.length === 1 ? '' : 's'}</span><button className="chip btn" onClick={openDupReview}>Review</button></div>}
           {!loaded ? <div className="empty">Loading...</div> : <ReceiptList receipts={receipts} settings={settings} onOpen={openReceipt} filter={filter} setFilter={setFilter} q={q} setQ={setQ} selecting={selecting} selected={selected} onSelectAll={selectAll} />}
-          {!selecting && <button className="fab" onClick={() => setCapturing(true)} aria-label="Add receipt">+</button>}
+          {!selecting && <button className="fab" onClick={() => { setToast(null); setCapturing('snap'); }} aria-label="Add receipt">+</button>}
         </div>
       );
     }
-    window.__receipts = { makeZip, readZip, buildExportZip, importData, dbGetAll, detectReceipt }; // for testing from the console
+    window.__receipts = { makeZip, readZip, buildExportZip, importData, dbGetAll, detectReceipt, buildCSV, reader }; // for testing from the console
     ReactDOM.createRoot(document.getElementById('root')).render(<ErrorBoundary><App /></ErrorBoundary>);
   </script>
 </body>
