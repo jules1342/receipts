@@ -406,7 +406,7 @@ const {
   useMemo,
   useCallback
 } = React;
-const BUILD_VERSION = '2026-12-24a-review-fixes';
+const BUILD_VERSION = '2026-12-24b-snap-pdf-claims';
 const ERR_KEY = 'receipts_errors';
 const logError = (where, e) => {
   try {
@@ -651,6 +651,29 @@ const dbDel = async (store, id) => {
   markSync(store);
   return r;
 };
+const dbPatch = async (id, fn) => {
+  const db = await openDB();
+  const out = await new Promise((res, rej) => {
+    const t = db.transaction('receipts', 'readwrite');
+    const st = t.objectStore('receipts');
+    let next = null;
+    const g = st.get(id);
+    g.onsuccess = () => {
+      try {
+        next = g.result ? fn(g.result) : null;
+        if (next) st.put(next);
+      } catch (e) {
+        t.abort();
+        rej(e);
+      }
+    };
+    t.oncomplete = () => res(next);
+    t.onerror = () => rej(t.error);
+    t.onabort = () => rej(t.error);
+  });
+  if (out) markSync('receipts');
+  return out;
+};
 const dbGetImageBlob = async id => {
   const r = await dbGet('images', id);
   return r ? r.blob : null;
@@ -694,6 +717,37 @@ const parseDate = txt => {
 const gstOf = total => {
   const t = +total;
   return isNaN(t) ? null : Math.round(t / 11 * 100) / 100;
+};
+const isNum = v => v !== null && v !== undefined && v !== '' && !isNaN(+v);
+const gstFor = r => !r.gstIncluded ? null : isNum(r.gst) ? +r.gst : gstOf(r.total);
+const addMonths = (iso, n) => {
+  const [y, m, d] = iso.split('-').map(Number);
+  const t = new Date(y, m - 1 + n, 1);
+  const last = new Date(t.getFullYear(), t.getMonth() + 1, 0).getDate();
+  return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(Math.min(d, last)).padStart(2, '0')}`;
+};
+const timeLeft = iso => {
+  const days = Math.round((new Date(iso + 'T00:00:00') - new Date(todayISO() + 'T00:00:00')) / 86400000);
+  if (days < 0) return 'ended';
+  if (days === 0) return 'ends today';
+  if (days < 60) return `${days} day${days === 1 ? '' : 's'} left`;
+  const m = Math.floor(days / 30.44);
+  return m < 24 ? `${m} months left` : `${Math.floor(m / 12)} years left`;
+};
+const isWarrantyTag = t => /^warrant/i.test(t),
+  isClaimTag = t => /^reimburs/i.test(t);
+const isClaim = r => (r.tags || []).some(isClaimTag);
+const CLAIM_LABEL = {
+  owed: 'To claim',
+  claimed: 'Claimed',
+  paid: 'Paid back'
+};
+const FIELD_LABEL = {
+  merchant: 'merchant',
+  date: 'date',
+  total: 'total',
+  category: 'category',
+  gst: 'GST'
 };
 const monthLabel = iso => {
   const d = new Date(iso + 'T00:00:00');
@@ -1185,6 +1239,7 @@ const detectReceipt = canvas => {
     quad,
     lines,
     detected,
+    solid: best ? best.sides.filter(x => !x.fb && !x.guess).length : 0,
     W,
     H
   };
@@ -1430,7 +1485,7 @@ const EXTRACT_SCHEMA = {
     },
     gst: {
       type: ['number', 'null'],
-      description: 'GST or tax amount if printed, else null'
+      description: 'GST amount exactly as printed, else null. Never calculate it: a receipt with GST-free items is not total / 11.'
     },
     currency: {
       type: 'string',
@@ -1454,6 +1509,10 @@ const EXTRACT_SCHEMA = {
     warranty_note: {
       type: ['string', 'null'],
       description: 'Any warranty period or product serial printed on the receipt, else null'
+    },
+    warranty_months: {
+      type: ['integer', 'null'],
+      description: 'Length of the warranty in months, only if a period is printed, else null'
     },
     receipt_number: {
       type: ['string', 'null'],
@@ -1487,9 +1546,9 @@ const EXTRACT_SCHEMA = {
       required: ['merchant', 'date', 'total', 'category']
     }
   },
-  required: ['merchant', 'date', 'total', 'gst', 'currency', 'category', 'suggested_tags', 'items_summary', 'warranty_note', 'receipt_number', 'account_number', 'confidence']
+  required: ['merchant', 'date', 'total', 'gst', 'currency', 'category', 'suggested_tags', 'items_summary', 'warranty_note', 'warranty_months', 'receipt_number', 'account_number', 'confidence']
 };
-const extractReceipt = async (pageDataUrls, apiKey, categories, tags) => {
+const extractReceipt = async (pageDataUrls, apiKey, categories, tags, retry = true) => {
   if (!apiKey) {
     const e = new Error('No API key. Add one in Settings.');
     e.kind = 'no_key';
@@ -1526,11 +1585,13 @@ const extractReceipt = async (pageDataUrls, apiKey, categories, tags) => {
         'Content-Type': 'application/json',
         'x-api-key': apiKey,
         'anthropic-version': '2023-06-01',
+        'anthropic-beta': 'server-side-fallback-2026-07-01',
         'anthropic-dangerous-direct-browser-access': 'true'
       },
       body: JSON.stringify({
-        model: 'claude-opus-5',
-        max_tokens: 4000,
+        model: 'claude-opus-5-6',
+        fallbacks: 'default',
+        max_tokens: 8000,
         output_config: {
           effort: 'low',
           format: {
@@ -1571,6 +1632,12 @@ const extractReceipt = async (pageDataUrls, apiKey, categories, tags) => {
     throw e;
   } finally {
     clearTimeout(timer);
+  }
+  if (j.stop_reason === 'schema_enforcement_failed' && retry) return extractReceipt(pageDataUrls, apiKey, categories, tags, false);
+  if (j.stop_reason === 'refusal') {
+    const e = new Error('Claude declined to read this image');
+    e.kind = 'bad_response';
+    throw e;
   }
   const text = (j.content || []).filter(c => c.type === 'text').map(c => c.text).join('').trim();
   try {
@@ -1778,7 +1845,8 @@ const buildManifest = (receipts, settings) => JSON.stringify({
   notDuplicates: settings.notDuplicates || [],
   receipts: receipts.map(r => ({
     ...r,
-    thumb: undefined
+    thumb: undefined,
+    originals: undefined
   }))
 });
 const relayPush = async () => {
@@ -1991,8 +2059,8 @@ const csvEscape = v => {
   return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
 };
 const buildCSV = receipts => {
-  const rows = [['id', 'date', 'item', 'merchant', 'total', 'gst_included', 'gst', 'currency', 'category', 'tags', 'receipt_number', 'comments', 'pages', 'needs_review']];
-  receipts.forEach(r => rows.push([r.id, r.date, r.items, r.merchant, r.total, r.gstIncluded ? 'yes' : 'no', r.gstIncluded ? gstOf(r.total) : '', r.currency, r.category, (r.tags || []).join('; '), r.receiptNo || '', r.comments, (r.pages || []).length, r.needsReview ? 'yes' : 'no']));
+  const rows = [['id', 'date', 'item', 'merchant', 'total', 'gst_included', 'gst', 'currency', 'category', 'tags', 'receipt_number', 'comments', 'pages', 'needs_review', 'warranty_ends', 'claim_status']];
+  receipts.forEach(r => rows.push([r.id, r.date, r.items, r.merchant, r.total, r.gstIncluded ? 'yes' : 'no', gstFor(r) ?? '', r.currency, r.category, (r.tags || []).join('; '), r.receiptNo || '', r.comments, (r.pages || []).length, r.needsReview ? 'yes' : 'no', r.warrantyEnd || '', isClaim(r) ? CLAIM_LABEL[r.claim] || '' : '']));
   return rows.map(r => r.map(csvEscape).join(',')).join('\n');
 };
 const safeName = t => String(t || '').replace(/[\\/:*?"<>|\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40);
@@ -2020,7 +2088,8 @@ const buildExportZip = async (receipts, settings) => {
       notDuplicates: settings.notDuplicates || [],
       receipts: receipts.map(r => ({
         ...r,
-        thumb: undefined
+        thumb: undefined,
+        originals: undefined
       }))
     }, null, 2))
   }, {
@@ -2106,13 +2175,15 @@ const importData = async (file, existing) => {
   for (const id of manifest.deleted || []) {
     const cur = await dbGet('receipts', id);
     if (!cur) continue;
-    for (const pid of cur.pages || []) await dbDel('images', pid);
-    await dbDel('receipts', id);
+    await deleteReceiptFully(cur);
     deleted++;
   }
   const allR = await dbGetAll('receipts');
   const referenced = new Set();
-  allR.forEach(r => (r.pages || []).forEach(pid => referenced.add(pid)));
+  allR.forEach(r => {
+    (r.pages || []).forEach(pid => referenced.add(pid));
+    rawIds(r).forEach(id => referenced.add(id));
+  });
   const allI = await dbGetAll('images');
   let orphans = 0;
   for (const im of allI) if (!referenced.has(im.id)) {
@@ -2160,11 +2231,16 @@ const shareOrDownload = async (blob, name) => {
   downloadBlob(blob, name);
   return 'downloaded';
 };
+const AI_MAX_PX = 2576,
+  AI_MAX_TOKENS = 4784,
+  AI_MAX_PAGES = 8;
 const extractPages = async (blobs, settings) => {
   const urls = [];
-  for (const b of blobs) {
-    const c = await blobToCanvas(b, 1568);
-    urls.push(c.toDataURL('image/jpeg', 0.85));
+  for (const b of blobs.slice(0, AI_MAX_PAGES)) {
+    const c = await blobToCanvas(b, AI_MAX_PX);
+    let k = 1;
+    while (Math.ceil(c.width * k / 28) * Math.ceil(c.height * k / 28) > AI_MAX_TOKENS) k -= 0.01;
+    urls.push(scaleCanvas(c, Math.floor(Math.max(c.width, c.height) * k), 0.88));
     c.width = 0;
     c.height = 0;
   }
@@ -2180,6 +2256,10 @@ const draftFromExtraction = (data, settings, base) => {
   const tags = data && Array.isArray(data.suggested_tags) ? data.suggested_tags.map(t => settings.tags.map(x => x).find(x => x.toLowerCase() === String(t).toLowerCase())).filter(Boolean) : [];
   const has = v => v !== null && v !== undefined && v !== '';
   const b = base || {};
+  const printedGst = data && data.gst > 0 ? data.gst : null;
+  if (printedGst !== null && has(data.total) && (data.currency || 'AUD') === 'AUD' && printedGst > gstOf(data.total) + 0.05) unsure.push('gst');
+  const allTags = Array.from(new Set([...(b.tags || []), ...tags]));
+  const boughtOn = data && data.date;
   const note = data && data.warranty_note ? `Warranty: ${data.warranty_note}` : '';
   const comments = b.comments ? note && !b.comments.includes(note) ? b.comments + '\n' + note : b.comments : note;
   return {
@@ -2189,10 +2269,13 @@ const draftFromExtraction = (data, settings, base) => {
     merchant: has(data && data.merchant) ? data.merchant : b.merchant || '',
     date: has(data && data.date) ? data.date : b.date || todayISO(),
     total: has(data && data.total) ? data.total : has(b.total) ? b.total : '',
-    gstIncluded: data ? !!(data.gst > 0) : !!b.gstIncluded,
+    gstIncluded: data ? printedGst !== null : !!b.gstIncluded,
+    gst: data ? printedGst : b.gst ?? null,
+    warrantyEnd: b.warrantyEnd || (data && data.warranty_months > 0 && /^\d{4}-\d{2}-\d{2}$/.test(boughtOn || '') ? addMonths(boughtOn, data.warranty_months) : ''),
+    claim: b.claim || (allTags.some(isClaimTag) && !isClaim(b) ? 'owed' : ''),
     currency: data && data.currency || b.currency || settings.currency,
     category: cat || b.category || '',
-    tags: Array.from(new Set([...(b.tags || []), ...tags])),
+    tags: allTags,
     comments,
     items: has(data && data.items_summary) ? data.items_summary : b.items || '',
     receiptNo: has(data && data.receipt_number) ? String(data.receipt_number).trim() : b.receiptNo || '',
@@ -2202,6 +2285,387 @@ const draftFromExtraction = (data, settings, base) => {
   };
 };
 const extractErrMsg = e => e.kind === 'no_key' ? 'No API key set. Fill the details in by hand, or add a key in Settings.' : `Reading failed: ${e.message}. Fill in the details by hand.`;
+const rawIds = r => (r.originals || []).map(o => o.raw);
+const dropOriginals = async r => {
+  for (const id of rawIds(r)) await tx('images', 'readwrite', s => s.delete(id));
+};
+const autoPage = async (blob, enhance) => {
+  const c = await blobToCanvas(blob, 3200);
+  const d = detectReceipt(c);
+  let page = d.quad && d.solid >= 3 ? warpQuad(c, d.quad, PAGE_MAX_PX) : null;
+  if (page) {
+    c.width = 0;
+    c.height = 0;
+  } else page = c;
+  const out = enhance ? enhanceCanvas(page) : page;
+  const b = await canvasToBlob(out, PAGE_JPEG_Q);
+  page.width = 0;
+  page.height = 0;
+  out.width = 0;
+  out.height = 0;
+  return b;
+};
+const reader = (() => {
+  const subs = new Set(),
+    held = new Set();
+  let running = false,
+    again = false,
+    timer = null,
+    tries = 0,
+    problem = '',
+    reading = '';
+  const emit = receipt => subs.forEach(fn => {
+    try {
+      fn({
+        receipt,
+        problem,
+        reading
+      });
+    } catch (_) {}
+  });
+  const patch = async (id, fn) => {
+    const r = await dbPatch(id, fn);
+    if (r) emit(r);
+    return r;
+  };
+  const nap = ms => new Promise(res => setTimeout(res, ms));
+  const prepare = async id => {
+    let r = await dbGet('receipts', id);
+    for (const o of r && r.originals || []) {
+      if (o.page) continue;
+      const raw = await dbGetImageBlob(o.raw);
+      if (!raw) continue;
+      await nap(30);
+      const blob = await autoPage(raw, loadSettings().enhanceDefault);
+      const pid = uid();
+      const thumb = (r.pages || []).length ? null : await makeThumb(blob);
+      await dbPut('images', {
+        id: pid,
+        blob
+      });
+      r = await patch(id, cur => ({
+        ...cur,
+        pages: [...(cur.pages || []), pid],
+        thumb: cur.thumb || thumb,
+        originals: (cur.originals || []).map(x => x.raw === o.raw ? {
+          ...x,
+          page: pid
+        } : x),
+        updatedAt: new Date().toISOString()
+      }));
+      if (!r) {
+        await dbDel('images', pid);
+        return null;
+      }
+    }
+    return r;
+  };
+  const run = async () => {
+    if (running) {
+      again = true;
+      return;
+    }
+    running = true;
+    clearTimeout(timer);
+    timer = null;
+    problem = '';
+    const seen = new Set();
+    try {
+      for (;;) {
+        const next = (await dbGetAll('receipts')).filter(r => r.readState === 'queued' && !held.has(r.id) && !seen.has(r.id)).sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''))[0];
+        if (!next) break;
+        seen.add(next.id);
+        let r = null;
+        try {
+          r = await prepare(next.id);
+        } catch (e) {
+          logError('prepare', e);
+          await patch(next.id, cur => ({
+            ...cur,
+            readState: 'failed',
+            readError: 'The photo could not be processed: ' + (e && e.message || e),
+            needsReview: true,
+            updatedAt: new Date().toISOString()
+          }));
+          continue;
+        }
+        if (!r || r.readState !== 'queued' || !(r.pages || []).length || problem) continue;
+        const settings = loadSettings();
+        if (!settings.apiKey) {
+          problem = 'no_key';
+          continue;
+        }
+        if (navigator.onLine === false) {
+          problem = 'offline';
+          continue;
+        }
+        reading = r.id;
+        emit(null);
+        try {
+          const blobs = [];
+          for (const pid of r.pages) {
+            const b = await dbGetImageBlob(pid);
+            if (b) blobs.push(b);
+          }
+          const data = await extractPages(blobs, settings);
+          tries = 0;
+          await patch(r.id, cur => {
+            if (cur.readState !== 'queued' || cur.pages.join() !== r.pages.join()) return null;
+            const d = draftFromExtraction(data, settings, cur);
+            return {
+              ...cur,
+              ...d,
+              id: cur.id,
+              pages: cur.pages,
+              total: d.total === '' ? null : d.total,
+              readState: null,
+              readError: '',
+              updatedAt: new Date().toISOString()
+            };
+          });
+        } catch (e) {
+          if (e.kind === 'network' || e.status === 429 || e.status >= 500) {
+            problem = 'retry';
+            timer = setTimeout(run, Math.min(15, Math.pow(2, tries++)) * 60000);
+          } else if (e.status === 401 || e.status === 403) problem = 'key';else {
+            logError('background read', e);
+            await patch(r.id, cur => cur.readState !== 'queued' ? null : {
+              ...cur,
+              readState: 'failed',
+              readError: e.message,
+              needsReview: true,
+              unsure: ['merchant', 'date', 'total', 'category'],
+              updatedAt: new Date().toISOString()
+            });
+          }
+        }
+        reading = '';
+      }
+    } catch (e) {
+      logError('reader', e);
+    }
+    reading = '';
+    running = false;
+    emit(null);
+    if (again) {
+      again = false;
+      run();
+    }
+  };
+  window.addEventListener('online', () => run());
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') run();
+  });
+  return {
+    run,
+    patch,
+    emit,
+    hold: id => held.add(id),
+    releaseAll: () => {
+      if (held.size) held.clear();
+      run();
+    },
+    requeue: async id => {
+      await patch(id, cur => ({
+        ...cur,
+        readState: 'queued',
+        readError: '',
+        needsReview: false,
+        updatedAt: new Date().toISOString()
+      }));
+      run();
+    },
+    subscribe: fn => {
+      subs.add(fn);
+      return () => subs.delete(fn);
+    }
+  };
+})();
+const createQueued = async ({
+  raws = [],
+  pages = [],
+  hold = false
+}) => {
+  const id = uid(),
+    now = new Date().toISOString(),
+    originals = [],
+    pids = [];
+  if (hold) reader.hold(id);
+  for (const blob of raws) {
+    const raw = uid();
+    await tx('images', 'readwrite', s => s.put({
+      id: raw,
+      blob
+    }));
+    originals.push({
+      raw,
+      page: null
+    });
+  }
+  for (const blob of pages) {
+    const pid = uid();
+    await dbPut('images', {
+      id: pid,
+      blob
+    });
+    pids.push(pid);
+  }
+  const r = {
+    id,
+    createdAt: now,
+    updatedAt: now,
+    merchant: '',
+    date: todayISO(),
+    total: null,
+    gstIncluded: false,
+    gst: null,
+    currency: loadSettings().currency,
+    category: '',
+    tags: [],
+    comments: '',
+    items: '',
+    receiptNo: '',
+    accountNo: '',
+    unsure: [],
+    needsReview: false,
+    pages: pids,
+    originals,
+    thumb: pages.length ? await makeThumb(pages[0]) : null,
+    readState: 'queued'
+  };
+  await dbPut('receipts', r);
+  reader.emit(r);
+  return r;
+};
+const pruneOriginals = async () => {
+  const limit = new Date(Date.now() - 30 * 86400000).toISOString();
+  for (const r of await dbGetAll('receipts')) if ((r.originals || []).length && !r.needsReview && !r.readState && (r.createdAt || '') < limit) {
+    await dropOriginals(r);
+    await reader.patch(r.id, cur => ({
+      ...cur,
+      originals: []
+    }));
+  }
+};
+const PDF_MAX_PAGES = 20;
+let pdfLib = null;
+const loadPdfLib = async () => {
+  if (pdfLib) return pdfLib;
+  const base = new URL('./pdf/', document.baseURI).href;
+  let lib;
+  try {
+    lib = await import(base + 'pdf.min.js');
+  } catch (_) {
+    throw new Error('The PDF reader could not load. It needs a connection the first time.');
+  }
+  lib.GlobalWorkerOptions.workerSrc = base + 'pdf.worker.min.js';
+  pdfLib = lib;
+  return lib;
+};
+const pdfToPages = async file => {
+  const lib = await loadPdfLib();
+  const base = new URL('./pdf/', document.baseURI).href;
+  const task = lib.getDocument({
+    data: new Uint8Array(await file.arrayBuffer()),
+    standardFontDataUrl: base + 'fonts/',
+    wasmUrl: base + 'wasm/'
+  });
+  try {
+    let doc;
+    try {
+      doc = await task.promise;
+    } catch (e) {
+      throw new Error(e && e.name === 'PasswordException' ? 'It is locked with a password.' : 'It is not a readable PDF.');
+    }
+    const out = [];
+    for (let n = 1; n <= Math.min(doc.numPages, PDF_MAX_PAGES); n++) {
+      const page = await doc.getPage(n);
+      const v1 = page.getViewport({
+        scale: 1
+      });
+      const viewport = page.getViewport({
+        scale: 2400 / Math.max(v1.width, v1.height)
+      });
+      const c = document.createElement('canvas');
+      c.width = Math.round(viewport.width);
+      c.height = Math.round(viewport.height);
+      await page.render({
+        canvas: c,
+        viewport
+      }).promise;
+      out.push(await canvasToBlob(c, PAGE_JPEG_Q));
+      c.width = 0;
+      c.height = 0;
+    }
+    return {
+      pages: out,
+      cut: Math.max(0, doc.numPages - PDF_MAX_PAGES)
+    };
+  } finally {
+    task.destroy().catch(() => {});
+  }
+};
+const isPdf = f => f.type === 'application/pdf' || /\.pdf$/i.test(f.name || '');
+const ingestFiles = async files => {
+  let added = 0;
+  const problems = [];
+  for (const f of files) {
+    const name = f.name || 'That file';
+    try {
+      if (isPdf(f)) {
+        const {
+          pages,
+          cut
+        } = await pdfToPages(f);
+        await createQueued({
+          pages
+        });
+        if (cut) problems.push(`${name}: only the first ${PDF_MAX_PAGES} pages were kept.`);
+      } else if (f.type === 'image/png') {
+        const c = await fileToCanvas(f, PAGE_MAX_PX);
+        const b = await canvasToBlob(c, PAGE_JPEG_Q);
+        c.width = 0;
+        c.height = 0;
+        await createQueued({
+          pages: [b]
+        });
+      } else {
+        const c = await fileToCanvas(f, 3200);
+        const b = await canvasToBlob(c, 0.9);
+        c.width = 0;
+        c.height = 0;
+        await createQueued({
+          raws: [b]
+        });
+      }
+      added++;
+    } catch (e) {
+      logError('ingest', e);
+      problems.push(`${name} was not added. ${isPdf(f) ? e.message : 'It is not an image the app can open.'}`);
+    }
+  }
+  reader.run();
+  return {
+    added,
+    problems
+  };
+};
+const SHARE_CACHE = 'receipts-share';
+const takeShared = async () => {
+  const files = [];
+  if (!('caches' in window) || !(await caches.has(SHARE_CACHE))) return files;
+  const c = await caches.open(SHARE_CACHE);
+  for (const req of await c.keys()) {
+    const resp = await c.match(req);
+    if (resp) files.push({
+      key: req,
+      file: new File([await resp.blob()], decodeURIComponent(resp.headers.get('x-name') || 'shared'), {
+        type: resp.headers.get('content-type') || ''
+      })
+    });
+  }
+  return files;
+};
 function ZoomPane({
   children,
   style,
@@ -2355,6 +2819,9 @@ const cameraErrMsg = e => {
   return e && e.message ? e.message : 'Could not start the camera.';
 };
 function InAppCamera({
+  onSnap,
+  onMore,
+  footer,
   onCapture,
   onCancel,
   onPick,
@@ -2667,6 +3134,16 @@ function InAppCamera({
         }).drawImage(v, 0, 0, w, h);
       }
       canvas.captureHow = how;
+      if (onSnap) {
+        try {
+          await onSnap(canvas);
+        } catch (e) {
+          logError('snap', e);
+          alert('That photo was not saved: ' + (e && e.message || e));
+        }
+        setBusy(false);
+        return;
+      }
       stopStream();
       onCapture(canvas);
     } catch (e) {
@@ -2715,8 +3192,17 @@ function InAppCamera({
     type: "file",
     accept: "image/*",
     hidden: true,
-    onChange: e => e.target.files[0] && onPick(e.target.files[0])
-  })), React.createElement("button", {
+    onChange: e => e.target.files[0] && onPick(e.target.files[0], [...e.target.files])
+  })), onMore && React.createElement("button", {
+    onClick: onMore,
+    style: {
+      background: 'transparent',
+      color: '#fff',
+      border: '1px solid #666',
+      borderRadius: 10,
+      padding: '10px 20px'
+    }
+  }, "PDF, or enter by hand"), React.createElement("button", {
     onClick: onCancel,
     style: {
       background: 'transparent',
@@ -2793,7 +3279,7 @@ function InAppCamera({
       opacity: 0.85,
       pointerEvents: 'none'
     }
-  }, React.createElement("span", null, "Page ", pageNo), React.createElement("span", null, res)), zoomCaps && React.createElement("div", {
+  }, React.createElement("span", null, pageNo === '' ? '' : `Page ${pageNo}`), React.createElement("span", null, res)), zoomCaps && React.createElement("div", {
     style: {
       position: 'absolute',
       right: 12,
@@ -2832,7 +3318,7 @@ function InAppCamera({
     style: {
       width: '100%'
     }
-  })), React.createElement("div", {
+  })), footer, React.createElement("div", {
     style: {
       padding: '12px 20px calc(24px + var(--safe-b))',
       background: '#000',
@@ -2869,14 +3355,29 @@ function InAppCamera({
   }, "Gallery", React.createElement("input", {
     type: "file",
     accept: "image/*",
+    multiple: !!onSnap,
     hidden: true,
     onChange: e => {
       if (e.target.files[0]) {
         stopStream();
-        onPick(e.target.files[0]);
+        onPick(e.target.files[0], [...e.target.files]);
       }
     }
-  }))), React.createElement("button", {
+  })), onMore && React.createElement("button", {
+    onClick: () => {
+      stopStream();
+      onMore();
+    },
+    style: {
+      background: 'transparent',
+      color: '#fff',
+      border: 'none',
+      fontSize: 12,
+      opacity: 0.8,
+      padding: 0,
+      textAlign: 'left'
+    }
+  }, "PDF, by hand...")), React.createElement("button", {
     onClick: capture,
     disabled: !ready || busy,
     style: {
@@ -2919,6 +3420,7 @@ function InAppCamera({
   }, "Light")))));
 }
 function CropEditor({
+  retakeLabel = 'Retake',
   canvas,
   onDone,
   onRetake,
@@ -3187,7 +3689,7 @@ function CropEditor({
       color: '#fff',
       fontSize: 15
     }
-  }, "Retake"), React.createElement("div", {
+  }, retakeLabel), React.createElement("div", {
     style: {
       fontSize: 12,
       opacity: 0.8,
@@ -3353,8 +3855,10 @@ const mergeReceipts = async (keep, drop) => {
   const merged = {
     ...keep
   };
-  for (const k of ['items', 'merchant', 'date', 'total', 'category', 'currency', 'receiptNo', 'accountNo']) if (!has(keep[k]) && has(drop[k])) merged[k] = drop[k];
+  for (const k of ['items', 'merchant', 'date', 'total', 'category', 'currency', 'receiptNo', 'accountNo', 'warrantyEnd', 'claim']) if (!has(keep[k]) && has(drop[k])) merged[k] = drop[k];
+  merged.gst = keep.gstIncluded ? keep.gst : drop.gst;
   merged.gstIncluded = !!(keep.gstIncluded || drop.gstIncluded);
+  merged.originals = [...(keep.originals || []), ...(drop.originals || [])];
   merged.tags = Array.from(new Set([...(keep.tags || []), ...(drop.tags || [])]));
   merged.comments = [keep.comments, drop.comments].filter(Boolean).filter((c, i, arr) => arr.indexOf(c) === i).join('\n');
   merged.pages = Array.from(new Set([...(keep.pages || []), ...(drop.pages || [])]));
@@ -3371,7 +3875,7 @@ const mergeReceipts = async (keep, drop) => {
   return merged;
 };
 const deleteReceiptFully = async r => {
-  for (const id of r.pages || []) await dbDel('images', id);
+  for (const id of [...(r.pages || []), ...rawIds(r)]) await dbDel('images', id);
   await dbDel('receipts', r.id);
 };
 function DupCard({
@@ -3752,10 +4256,10 @@ function DuplicateReview({
     onClick: next
   }, "Decide later")));
 }
-const FIELDS = [['items', 'Item'], ['merchant', 'Merchant'], ['date', 'Date'], ['total', 'Total'], ['gstIncluded', 'GST'], ['category', 'Category'], ['tags', 'Tags'], ['receiptNo', 'Receipt no.'], ['accountNo', 'Account no.'], ['comments', 'Comments']];
+const FIELDS = [['items', 'Item'], ['merchant', 'Merchant'], ['date', 'Date'], ['total', 'Total'], ['gstIncluded', 'GST'], ['gst', 'GST amount'], ['category', 'Category'], ['tags', 'Tags'], ['receiptNo', 'Receipt no.'], ['accountNo', 'Account no.'], ['comments', 'Comments']];
 const showVal = (k, v, cur) => {
   if (k === 'date') return fmtDate(v) || '';
-  if (k === 'total') return fmtMoney(v, cur) || '';
+  if (k === 'total' || k === 'gst') return fmtMoney(v, cur) || '';
   if (k === 'gstIncluded') return v ? 'Included' : 'Not included';
   if (k === 'tags') return (v || []).map(t => '#' + t).join(' ');
   return v || '';
@@ -3763,6 +4267,7 @@ const showVal = (k, v, cur) => {
 const sameVal = (k, a, b) => {
   if (k === 'tags') return (a || []).join('|') === (b || []).join('|');
   if (k === 'gstIncluded') return !!a === !!b;
+  if (k === 'gst') return (isNum(a) ? (+a).toFixed(2) : '') === (isNum(b) ? (+b).toFixed(2) : '');
   if (k === 'total') {
     const ea = a === null || a === undefined || a === '',
       eb = b === null || b === undefined || b === '';
@@ -3981,7 +4486,106 @@ function BulkReview({
     onClick: acceptAll
   }, "Accept all ", pending, " remaining")));
 }
+function SnapFlow({
+  settings,
+  setSettings,
+  onFiles,
+  onMore,
+  onClose
+}) {
+  const [last, setLast] = useState(null);
+  const [addPage, setAddPage] = useState(false);
+  const [count, setCount] = useState(0);
+  const idle = useRef(null);
+  const settle = () => {
+    clearTimeout(idle.current);
+    setLast(null);
+    setAddPage(false);
+    reader.releaseAll();
+  };
+  useEffect(() => () => {
+    clearTimeout(idle.current);
+    reader.releaseAll();
+  }, []);
+  const onSnap = async canvas => {
+    clearTimeout(idle.current);
+    const blob = await canvasToBlob(canvas, 0.9);
+    canvas.width = 0;
+    canvas.height = 0;
+    if (addPage && last) {
+      const raw = uid();
+      await tx('images', 'readwrite', s => s.put({
+        id: raw,
+        blob
+      }));
+      const r = await reader.patch(last.id, cur => ({
+        ...cur,
+        originals: [...(cur.originals || []), {
+          raw,
+          page: null
+        }],
+        updatedAt: new Date().toISOString()
+      }));
+      if (!r) throw new Error('the receipt is gone');
+      setLast({
+        id: last.id,
+        pages: last.pages + 1
+      });
+    } else {
+      const r = await createQueued({
+        raws: [blob],
+        hold: true
+      });
+      setLast({
+        id: r.id,
+        pages: 1
+      });
+      setCount(n => n + 1);
+    }
+    setAddPage(false);
+    idle.current = setTimeout(settle, 10000);
+  };
+  crumb('snap');
+  const footer = (last || count > 0) && React.createElement("div", {
+    style: {
+      background: '#000',
+      color: '#fff',
+      padding: '8px 16px 0',
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: 8,
+      fontSize: 13
+    }
+  }, React.createElement("span", null, addPage ? 'Next photo joins the last receipt' : `${count} receipt${count === 1 ? '' : 's'} saved${last && last.pages > 1 ? ` (last has ${last.pages} pages)` : ''}`), React.createElement("span", {
+    className: "row",
+    style: {
+      gap: 6
+    }
+  }, last && React.createElement("button", {
+    className: "chip btn",
+    onClick: () => {
+      clearTimeout(idle.current);
+      if (addPage) idle.current = setTimeout(settle, 10000);
+      setAddPage(!addPage);
+    }
+  }, addPage ? 'New receipt instead' : '+ Page'), React.createElement("button", {
+    className: "chip btn on",
+    onClick: onClose
+  }, "Done")));
+  return React.createElement(InAppCamera, {
+    pageNo: addPage && last ? last.pages + 1 : '',
+    footer: footer,
+    onSnap: onSnap,
+    onMore: onMore,
+    onPick: (f, all) => onFiles(all || [f]),
+    onCancel: onClose,
+    settings: settings,
+    setSettings: setSettings
+  });
+}
 function CaptureFlow({
+  onFiles,
   settings,
   setSettings,
   onSaved,
@@ -4169,7 +4773,7 @@ function CaptureFlow({
       padding: 16
     },
     onClick: () => setStage('camera')
-  }, "Take a photo"), React.createElement("button", {
+  }, "Take a photo and adjust the crop"), React.createElement("button", {
     className: "btn wide",
     style: {
       padding: 16
@@ -4181,7 +4785,19 @@ function CaptureFlow({
     accept: "image/*",
     hidden: true,
     onChange: e => e.target.files[0] && onPick(e.target.files[0])
-  }), React.createElement("button", {
+  }), React.createElement("label", {
+    className: "btn wide",
+    style: {
+      padding: 16,
+      textAlign: 'center'
+    }
+  }, "Choose a PDF", React.createElement("input", {
+    type: "file",
+    accept: "application/pdf,.pdf",
+    multiple: true,
+    hidden: true,
+    onChange: e => e.target.files.length && onFiles([...e.target.files])
+  })), React.createElement("button", {
     className: "btn wide",
     style: {
       padding: 16
@@ -4454,11 +5070,24 @@ function ReceiptForm({
   const [r, setR] = useState(draft);
   const [saving, setSaving] = useState(false);
   const [armed, setArmed] = useState(false);
-  const set = (k, v) => setR(x => ({
+  const sure = k => setR(x => ({
     ...x,
-    [k]: v,
     unsure: (x.unsure || []).filter(f => f !== k)
   }));
+  const set = (k, v) => setR(x => {
+    const n = {
+      ...x,
+      [k]: v,
+      unsure: (x.unsure || []).filter(f => f !== k)
+    };
+    if (k === 'total' && x.gstIncluded && (!isNum(x.gst) || Math.abs(+x.gst - gstOf(x.total)) < 0.005)) n.gst = gstOf(v);
+    if (k === 'gstIncluded') {
+      n.gst = v ? gstOf(x.total) : null;
+      n.unsure = n.unsure.filter(f => f !== 'gst');
+    }
+    if (k === 'tags' && v.some(isClaimTag) && !(x.tags || []).some(isClaimTag) && !x.claim) n.claim = 'owed';
+    return n;
+  });
   const unsure = k => (r.unsure || []).includes(k);
   const addCat = c => {
     if (!settings.categories.includes(c)) setSettings(s => ({
@@ -4477,7 +5106,7 @@ function ReceiptForm({
     const out = {
       ...r,
       total: r.total === '' ? null : +r.total,
-      gst: r.gstIncluded ? gstOf(r.total) : null,
+      gst: gstFor(r),
       needsReview: (r.unsure || []).length > 0
     };
     try {
@@ -4495,8 +5124,17 @@ function ReceiptForm({
   const Note = ({
     k
   }) => unsure(k) ? React.createElement("div", {
-    className: "unsure-note"
-  }, "Check this") : null;
+    className: "unsure-note row",
+    style: {
+      justifyContent: 'space-between',
+      flexWrap: 'wrap',
+      gap: 4
+    }
+  }, "Check this", React.createElement("button", {
+    type: "button",
+    className: "chip btn",
+    onClick: () => sure(k)
+  }, "Looks right")) : null;
   return React.createElement("div", {
     className: "sheet"
   }, React.createElement("div", {
@@ -4604,9 +5242,7 @@ function ReceiptForm({
       color: 'var(--ink)',
       cursor: 'pointer'
     }
-  }, React.createElement("span", null, "GST included", r.gstIncluded && r.total !== '' ? React.createElement("span", {
-    className: "muted small"
-  }, " (", fmtMoney(gstOf(r.total), r.currency), ")") : null), React.createElement("input", {
+  }, React.createElement("span", null, "GST included"), React.createElement("input", {
     type: "checkbox",
     checked: !!r.gstIncluded,
     onChange: e => set('gstIncluded', e.target.checked),
@@ -4614,6 +5250,28 @@ function ReceiptForm({
       width: 22,
       height: 22
     }
+  })), r.gstIncluded && React.createElement("div", {
+    className: unsure('gst') ? 'field unsure' : '',
+    style: {
+      marginTop: 6
+    }
+  }, React.createElement("div", {
+    className: "row"
+  }, React.createElement("span", {
+    className: "small muted grow"
+  }, "GST amount, as printed"), React.createElement("input", {
+    type: "number",
+    inputMode: "decimal",
+    step: "0.01",
+    "aria-label": "GST amount",
+    value: r.gst ?? '',
+    onChange: e => set('gst', e.target.value),
+    placeholder: String(gstOf(r.total) ?? ''),
+    style: {
+      width: 130
+    }
+  })), React.createElement(Note, {
+    k: "gst"
   }))), React.createElement("div", {
     className: 'field' + (unsure('category') ? ' unsure' : '')
   }, React.createElement("label", null, "Category (pick one)"), React.createElement(ChipPicker, {
@@ -4633,7 +5291,31 @@ function ReceiptForm({
     onChange: v => set('tags', v),
     onAdd: addTag,
     addLabel: "New tag"
-  })), React.createElement("div", {
+  })), (r.warrantyEnd || (r.tags || []).some(isWarrantyTag)) && React.createElement("div", {
+    className: "field"
+  }, React.createElement("label", null, "Warranty ends"), React.createElement(DateField, {
+    value: r.warrantyEnd || '',
+    onChange: v => set('warrantyEnd', v)
+  }), r.date && React.createElement("div", {
+    className: "chips",
+    style: {
+      marginTop: 6
+    }
+  }, [1, 2, 3, 5, 10].map(y => React.createElement("button", {
+    key: y,
+    type: "button",
+    className: 'chip btn' + (r.warrantyEnd === addMonths(r.date, y * 12) ? ' on' : ''),
+    onClick: () => set('warrantyEnd', addMonths(r.date, y * 12))
+  }, y, " year", y === 1 ? '' : 's')))), isClaim(r) && React.createElement("div", {
+    className: "field"
+  }, React.createElement("label", null, "Reimbursement"), React.createElement("div", {
+    className: "seg"
+  }, Object.entries(CLAIM_LABEL).map(([k, l]) => React.createElement("button", {
+    key: k,
+    type: "button",
+    className: r.claim === k ? 'on' : '',
+    onClick: () => set('claim', k)
+  }, l)))), React.createElement("div", {
     className: "row"
   }, React.createElement("div", {
     className: "field grow"
@@ -4820,8 +5502,15 @@ function ReceiptDetail({
       ...rec,
       pages: receipt.pages,
       thumb: receipt.thumb,
+      originals: receipt.originals,
+      readState: null,
+      readError: '',
       updatedAt: new Date().toISOString()
     };
+    if (!full.needsReview) {
+      await dropOriginals(full);
+      full.originals = [];
+    }
     await dbPut('receipts', full);
     onChanged(full);
     setEditing(false);
@@ -4854,17 +5543,72 @@ function ReceiptDetail({
       }
     })();
   }, [receipt.pages]);
+  const looksRight = async () => {
+    await save({
+      unsure: [],
+      needsReview: false
+    });
+    onClose();
+  };
+  const setClaim = async claim => {
+    const full = {
+      ...receipt,
+      claim,
+      updatedAt: new Date().toISOString()
+    };
+    await dbPut('receipts', full);
+    onChanged(full);
+  };
+  const rawOf = pid => (receipt.originals || []).find(o => o.page === pid);
+  const [recrop, setRecrop] = useState(null);
+  useBack(!!recrop, () => setRecrop(null));
+  const openRecrop = async pid => {
+    const o = rawOf(pid);
+    const b = o && (await dbGetImageBlob(o.raw));
+    if (!b) {
+      alert('The original photo is no longer on this phone.');
+      return;
+    }
+    setRecrop({
+      page: pid,
+      canvas: await blobToCanvas(b, 3200)
+    });
+  };
+  const recropDone = async blob => {
+    const id = uid(),
+      old = recrop.page;
+    await dbPut('images', {
+      id,
+      blob
+    });
+    const thumb = receipt.pages[0] === old ? await makeThumb(blob) : receipt.thumb;
+    const r = await reader.patch(receipt.id, cur => ({
+      ...cur,
+      thumb,
+      pages: cur.pages.map(p => p === old ? id : p),
+      originals: (cur.originals || []).map(o => o.page === old ? {
+        ...o,
+        page: id
+      } : o),
+      updatedAt: new Date().toISOString()
+    }));
+    await dbDel('images', old);
+    setRecrop(null);
+    if (r && (r.needsReview || r.readState)) reader.requeue(r.id);
+  };
   const del = async () => {
-    for (const id of receipt.pages || []) await dbDel('images', id);
-    await dbDel('receipts', receipt.id);
+    await deleteReceiptFully(receipt);
     onDeleted(receipt.id);
   };
   const removePage = async id => {
     await dbDel('images', id);
+    const gone = rawOf(id);
+    if (gone) await dbDel('images', gone.raw);
     const rest = (receipt.pages || []).filter(p => p !== id);
     const full = {
       ...receipt,
       pages: rest,
+      originals: (receipt.originals || []).filter(o => o.page !== id),
       thumb: (receipt.pages || [])[0] === id ? null : receipt.thumb,
       updatedAt: new Date().toISOString()
     };
@@ -4886,6 +5630,13 @@ function ReceiptDetail({
     onChanged(full);
     endAdding();
   };
+  if (recrop) return React.createElement(CropEditor, {
+    canvas: recrop.canvas,
+    enhanceDefault: settings.enhanceDefault,
+    onDone: recropDone,
+    onRetake: () => setRecrop(null),
+    retakeLabel: "Cancel"
+  });
   if (adding) return React.createElement(AddPageFlow, {
     settings: settings,
     setSettings: setSettings,
@@ -4953,13 +5704,39 @@ function ReceiptDetail({
   }, "Receipt"), React.createElement("button", {
     className: "btn",
     onClick: () => setEditing(true)
-  }, "Edit")), receipt.needsReview && React.createElement("div", {
+  }, "Edit")), receipt.readState === 'queued' && React.createElement("div", {
+    className: "banner info"
+  }, "Waiting to be read. You can leave this page."), receipt.readState === 'failed' && React.createElement("div", {
+    className: "banner err"
+  }, React.createElement("div", null, "Could not be read. ", receipt.readError), React.createElement("div", {
+    className: "row",
+    style: {
+      marginTop: 8
+    }
+  }, React.createElement("button", {
+    className: "chip btn",
+    onClick: () => reader.requeue(receipt.id)
+  }, "Try again"), React.createElement("button", {
+    className: "chip btn",
+    onClick: () => setEditing(true)
+  }, "Fill in by hand"))), receipt.needsReview && receipt.readState !== 'failed' && React.createElement("div", {
     className: "banner",
     style: {
       background: 'var(--amber-soft)',
       color: 'var(--amber)'
     }
-  }, "Some fields were unsure when this was read. Open Edit to confirm them."), React.createElement("div", {
+  }, React.createElement("div", null, (receipt.unsure || []).length ? `Check the ${receipt.unsure.map(k => FIELD_LABEL[k] || k).join(', ')}.` : 'Some details need a check.'), React.createElement("div", {
+    className: "row",
+    style: {
+      marginTop: 8
+    }
+  }, React.createElement("button", {
+    className: "chip btn on",
+    onClick: looksRight
+  }, "Looks right"), React.createElement("button", {
+    className: "chip btn",
+    onClick: () => setEditing(true)
+  }, "Edit"))), React.createElement("div", {
     className: "card"
   }, React.createElement("div", {
     className: "row",
@@ -5008,7 +5785,9 @@ function ReceiptDetail({
     }
   }, React.createElement("span", {
     className: "k"
-  }, "GST"), React.createElement("span", null, receipt.gstIncluded ? `Included, ${fmtMoney(gstOf(receipt.total), receipt.currency)}` : 'Not included'), receipt.receiptNo && React.createElement(React.Fragment, null, React.createElement("span", {
+  }, "GST"), React.createElement("span", null, receipt.gstIncluded ? `Included, ${fmtMoney(gstFor(receipt), receipt.currency)}` : 'Not included'), receipt.warrantyEnd && React.createElement(React.Fragment, null, React.createElement("span", {
+    className: "k"
+  }, "Warranty"), React.createElement("span", null, receipt.warrantyEnd < todayISO() ? 'Ended' : 'Until', " ", fmtDate(receipt.warrantyEnd), receipt.warrantyEnd < todayISO() ? '' : `, ${timeLeft(receipt.warrantyEnd)}`)), receipt.receiptNo && React.createElement(React.Fragment, null, React.createElement("span", {
     className: "k"
   }, "Receipt no."), React.createElement("span", {
     style: {
@@ -5028,7 +5807,20 @@ function ReceiptDetail({
     }
   }, receipt.comments)), React.createElement("span", {
     className: "k"
-  }, "Added"), React.createElement("span", null, fmtDate((receipt.createdAt || '').slice(0, 10))))), readErr && React.createElement("div", {
+  }, "Added"), React.createElement("span", null, fmtDate((receipt.createdAt || '').slice(0, 10))))), isClaim(receipt) && React.createElement("div", {
+    className: "card"
+  }, React.createElement("div", {
+    className: "flabel",
+    style: {
+      marginBottom: 6
+    }
+  }, "Reimbursement"), React.createElement("div", {
+    className: "seg"
+  }, Object.entries(CLAIM_LABEL).map(([k, l]) => React.createElement("button", {
+    key: k,
+    className: receipt.claim === k ? 'on' : '',
+    onClick: () => setClaim(k)
+  }, l)))), readErr && React.createElement("div", {
     className: "banner err",
     onClick: () => setReadErr(null)
   }, readErr), React.createElement("div", {
@@ -5052,8 +5844,9 @@ function ReceiptDetail({
       gridTemplateColumns: '1fr 1fr',
       gap: 10
     }
-  }, pages.map((p, i) => React.createElement("img", {
-    key: p.id,
+  }, pages.map((p, i) => React.createElement("div", {
+    key: p.id
+  }, React.createElement("img", {
     src: p.url,
     onClick: () => setViewer(i),
     style: {
@@ -5062,7 +5855,13 @@ function ReceiptDetail({
       border: '1px solid var(--line)',
       background: '#fff'
     }
-  }))));
+  }), rawOf(p.id) && React.createElement("button", {
+    className: "chip btn",
+    style: {
+      marginTop: 4
+    },
+    onClick: () => openRecrop(p.id)
+  }, "Fix crop")))));
 }
 function AddPageFlow({
   settings,
@@ -5100,9 +5899,10 @@ const EMPTY_FILTER = {
   to: '',
   cats: [],
   tags: [],
-  review: false
+  review: false,
+  view: ''
 };
-const filterCount = f => (f.from ? 1 : 0) + (f.to ? 1 : 0) + f.cats.length + f.tags.length + (f.review ? 1 : 0);
+const filterCount = f => (f.from ? 1 : 0) + (f.to ? 1 : 0) + f.cats.length + f.tags.length + (f.review ? 1 : 0) + (f.view ? 1 : 0);
 function ReceiptRow({
   r,
   cats,
@@ -5158,7 +5958,7 @@ function ReceiptRow({
       fontWeight: 600,
       lineHeight: 1.25
     }
-  }, r.items || r.merchant || 'Receipt'), React.createElement("div", {
+  }, r.items || r.merchant || (r.readState === 'queued' ? 'New receipt' : 'Receipt')), React.createElement("div", {
     className: "amt",
     style: {
       whiteSpace: 'nowrap'
@@ -5179,9 +5979,19 @@ function ReceiptRow({
   }, r.category), (r.tags || []).map(t => React.createElement("span", {
     key: t,
     className: "chip tag"
-  }, "#", t)), r.needsReview && React.createElement("span", {
+  }, "#", t)), r.readState === 'queued' && React.createElement("span", {
+    className: "chip",
+    style: {
+      background: '#eee',
+      color: '#555'
+    }
+  }, "Waiting to be read"), r.needsReview && React.createElement("span", {
     className: "chip warn"
-  }, "Check"), (r.pages || []).length > 1 && React.createElement("span", {
+  }, r.readState === 'failed' ? 'Not read' : 'Check'), isClaim(r) && r.claim && React.createElement("span", {
+    className: 'chip' + (r.claim === 'owed' ? ' warn' : '')
+  }, CLAIM_LABEL[r.claim]), r.warrantyEnd && r.warrantyEnd >= todayISO() && React.createElement("span", {
+    className: "chip"
+  }, "Warranty: ", timeLeft(r.warrantyEnd)), (r.pages || []).length > 1 && React.createElement("span", {
     className: "chip",
     style: {
       background: '#eee',
@@ -5211,6 +6021,7 @@ function ReceiptList({
     if (f.cats.length) list = list.filter(r => f.cats.includes(r.category));
     if (f.tags.length) list = list.filter(r => f.tags.some(t => (r.tags || []).includes(t)));
     if (f.review) list = list.filter(r => r.needsReview);
+    if (f.view === 'warranty') list = list.filter(r => r.warrantyEnd && r.warrantyEnd >= todayISO());else if (f.view) list = list.filter(r => isClaim(r) && (r.claim || 'unset') === f.view);
     if (f.from) list = list.filter(r => (r.date || '') >= f.from);
     if (f.to) list = list.filter(r => (r.date || '') <= f.to);
     if (q.trim()) {
@@ -5218,11 +6029,11 @@ function ReceiptList({
       list = list.filter(r => [r.merchant, r.items, r.comments, r.category, r.receiptNo, r.accountNo, (r.tags || []).join(' '), String(r.total)].join(' ').toLowerCase().includes(s));
     }
     const byDate = (a, b) => (a.date || '').localeCompare(b.date || '') || (a.createdAt || '').localeCompare(b.createdAt || '');
-    if (f.sort === 'date_asc') list.sort(byDate);else if (f.sort === 'amount_desc') list.sort((a, b) => (+b.total || 0) - (+a.total || 0));else if (f.sort === 'amount_asc') list.sort((a, b) => (+a.total || 0) - (+b.total || 0));else list.sort((a, b) => byDate(b, a));
+    if (f.view === 'warranty') list.sort((a, b) => a.warrantyEnd.localeCompare(b.warrantyEnd));else if (f.sort === 'date_asc') list.sort(byDate);else if (f.sort === 'amount_desc') list.sort((a, b) => (+b.total || 0) - (+a.total || 0));else if (f.sort === 'amount_asc') list.sort((a, b) => (+a.total || 0) - (+b.total || 0));else list.sort((a, b) => byDate(b, a));
     return list;
-  }, [receipts, f.cats, f.tags, f.review, f.from, f.to, f.sort, q]);
+  }, [receipts, f.cats, f.tags, f.review, f.view, f.from, f.to, f.sort, q]);
   const total = shown.reduce((s, r) => s + (+r.total || 0), 0);
-  const grouped = f.sort === 'date_desc' || f.sort === 'date_asc';
+  const grouped = f.view !== 'warranty' && (f.sort === 'date_desc' || f.sort === 'date_asc');
   const groups = useMemo(() => {
     if (!grouped) return [{
       key: 'all',
@@ -5254,7 +6065,26 @@ function ReceiptList({
     ...f,
     [key]: f[key].includes(v) ? f[key].filter(x => x !== v) : [...f[key], v]
   });
-  const sortLabel = {
+  const track = useMemo(() => {
+    const sum = l => fmtMoney(l.reduce((s, r) => s + (+r.total || 0), 0), settings.currency);
+    const claims = receipts.filter(isClaim);
+    const by = k => claims.filter(r => (r.claim || 'unset') === k);
+    const live = receipts.filter(r => r.warrantyEnd && r.warrantyEnd >= todayISO());
+    const soon = live.map(r => r.warrantyEnd).sort()[0];
+    const out = [];
+    if (by('owed').length) out.push(['owed', 'To claim', sum(by('owed')), by('owed').length]);
+    if (by('claimed').length) out.push(['claimed', 'Waiting on', sum(by('claimed')), by('claimed').length]);
+    if (by('unset').length) out.push(['unset', 'Claim status not set', sum(by('unset')), by('unset').length]);
+    if (live.length) out.push(['warranty', 'Under warranty', 'next: ' + timeLeft(soon), live.length]);
+    return out;
+  }, [receipts, settings.currency]);
+  const VIEW_LABEL = {
+    owed: 'To claim',
+    claimed: 'Waiting on',
+    unset: 'Claim status not set',
+    warranty: 'Under warranty'
+  };
+  const sortLabel = f.view === 'warranty' ? 'Ending first' : {
     date_desc: 'Newest first',
     date_asc: 'Oldest first',
     amount_desc: 'Largest first',
@@ -5372,7 +6202,27 @@ function ReceiptList({
   }, "Clear"), React.createElement("button", {
     className: "btn primary",
     onClick: () => setPanel(false)
-  }, "Done")))), !panel && n > 0 && React.createElement("div", {
+  }, "Done")))), !panel && !f.view && track.length > 0 && React.createElement("div", {
+    className: "filters"
+  }, track.map(([k, label, detail, num]) => React.createElement("button", {
+    key: k,
+    className: "card",
+    style: {
+      margin: 0,
+      padding: '8px 12px',
+      textAlign: 'left',
+      flexShrink: 0
+    },
+    onClick: () => setFilter({
+      ...EMPTY_FILTER,
+      sort: f.sort,
+      view: k
+    })
+  }, React.createElement("div", {
+    className: "small muted"
+  }, label, " (", num, ")"), React.createElement("div", {
+    className: "amt"
+  }, detail)))), !panel && n > 0 && React.createElement("div", {
     className: "filters"
   }, f.from && React.createElement("button", {
     className: "chip btn on",
@@ -5394,7 +6244,13 @@ function ReceiptList({
     key: t,
     className: "chip btn on",
     onClick: () => toggleIn('tags', t)
-  }, "#", t, " x")), f.review && React.createElement("button", {
+  }, "#", t, " x")), f.view && React.createElement("button", {
+    className: "chip btn on",
+    onClick: () => setFilter({
+      ...f,
+      view: ''
+    })
+  }, VIEW_LABEL[f.view], " x"), f.review && React.createElement("button", {
     className: "chip btn on",
     onClick: () => setFilter({
       ...f,
@@ -5684,6 +6540,7 @@ function Settings({
         apiKey: keyDraft.trim()
       }));
       note('ok', 'API key saved.');
+      setTimeout(() => reader.run(), 300);
     }
   }, "Save")), React.createElement("div", {
     className: "small muted",
@@ -6025,6 +6882,77 @@ function App() {
       navigator.storage && navigator.storage.persist && navigator.storage.persist();
     } catch (_) {}
   }, []);
+  const [toast, setToast] = useState(null);
+  const [read, setRead] = useState({
+    problem: '',
+    reading: ''
+  });
+  const [backup, setBackup] = useState({
+    error: null,
+    last: null
+  });
+  useEffect(() => driveSync.subscribe(setBackup), []);
+  useEffect(() => reader.subscribe(({
+    receipt,
+    problem,
+    reading
+  }) => {
+    setRead({
+      problem,
+      reading
+    });
+    if (!receipt) return;
+    setReceipts(list => list.some(x => x.id === receipt.id) ? list.map(x => x.id === receipt.id ? receipt : x) : [...list, receipt]);
+    setOpen(o => o && o.id === receipt.id ? receipt : o);
+  }), []);
+  const addFiles = async files => {
+    setCapturing(false);
+    setToast({
+      kind: 'info',
+      text: files.length === 1 ? `Adding ${files[0].name || 'the file'}...` : `Adding ${files.length} files...`
+    });
+    const {
+      added,
+      problems
+    } = await ingestFiles(files);
+    setToast(problems.length ? {
+      kind: 'err',
+      text: (added ? `${added} added. ` : '') + problems.join(' ')
+    } : null);
+  };
+  useEffect(() => {
+    (async () => {
+      const shared = new URLSearchParams(window.location.search).get('shared');
+      if (shared) {
+        try {
+          history.replaceState(history.state, '', './');
+        } catch (_) {}
+      }
+      try {
+        const waiting = await takeShared();
+        if (waiting.length) {
+          await addFiles(waiting.map(w => w.file));
+          const c = await caches.open(SHARE_CACHE);
+          for (const w of waiting) await c.delete(w.key);
+        } else if (shared) setToast({
+          kind: 'err',
+          text: 'That app did not share a photo or PDF. Save the file, then share it from there.'
+        });
+      } catch (e) {
+        logError('share', e);
+        setToast({
+          kind: 'err',
+          text: 'The shared file could not be added.'
+        });
+      }
+      try {
+        await pruneOriginals();
+      } catch (e) {
+        logError('prune', e);
+      }
+      reader.run();
+    })();
+  }, []);
   const onSaved = (r, removedId) => {
     setReceipts(list => [...list.filter(x => x.id !== r.id && x.id !== removedId), r]);
     setCapturing(false);
@@ -6036,7 +6964,7 @@ function App() {
     setDupReviewKey(k => k + 1);
     setDupReview(true);
   };
-  useBack(capturing, () => setCapturing(false));
+  useBack(!!capturing, () => setCapturing(false));
   useBack(!!open, () => setOpen(null));
   useBack(showSettings, () => setShowSettings(false));
   useBack(dupReview, () => setDupReview(false));
@@ -6123,6 +7051,8 @@ function App() {
   const applyProposal = async (item, full) => {
     const saved = {
       ...full,
+      readState: null,
+      readError: '',
       updatedAt: new Date().toISOString()
     };
     await dbPut('receipts', saved);
@@ -6134,6 +7064,19 @@ function App() {
     const targets = receipts.filter(r => selected.has(r.id));
     for (const r of targets) await deleteReceiptFully(r);
     setReceipts(list => list.filter(x => !selected.has(x.id)));
+    setSelected(new Set());
+    setSelecting(false);
+  };
+  const bulkClaim = async claim => {
+    for (const r of receipts) if (selected.has(r.id) && isClaim(r)) {
+      const full = {
+        ...r,
+        claim,
+        updatedAt: new Date().toISOString()
+      };
+      await dbPut('receipts', full);
+      setReceipts(list => list.map(x => x.id === full.id ? full : x));
+    }
     setSelected(new Set());
     setSelecting(false);
   };
@@ -6160,6 +7103,14 @@ function App() {
     }
   }, [onList, loaded]);
   const dupPairs = useMemo(() => findDuplicates(receipts, settings.notDuplicates), [receipts, settings.notDuplicates]);
+  const waitingCount = receipts.filter(r => r.readState === 'queued').length,
+    checkCount = receipts.filter(r => r.needsReview).length;
+  const waitingText = {
+    no_key: `${waitingCount} saved, not read yet. Add your Claude key in Settings.`,
+    key: `${waitingCount} saved, not read yet. Claude refused the API key.`,
+    offline: `${waitingCount} saved. They will be read when you are online.`,
+    retry: `${waitingCount} saved. Claude could not be reached; the app will try again.`
+  }[read.problem] || `Reading ${waitingCount} receipt${waitingCount === 1 ? '' : 's'}...`;
   const onChanged = r => {
     setReceipts(list => list.map(x => x.id === r.id ? r : x));
     setOpen(r);
@@ -6169,7 +7120,15 @@ function App() {
     setOpen(null);
   };
   crumb(capturing ? 'capture' : open ? 'detail' : showSettings ? 'settings' : review ? 'bulk-review' : dupReview ? 'duplicates' : selecting ? 'select' : 'list');
+  if (capturing === 'snap') return React.createElement(SnapFlow, {
+    settings: settings,
+    setSettings: setSettings,
+    onFiles: addFiles,
+    onMore: () => setCapturing('choose'),
+    onClose: () => setCapturing(false)
+  });
   if (capturing) return React.createElement(CaptureFlow, {
+    onFiles: addFiles,
     settings: settings,
     setSettings: setSettings,
     onSaved: onSaved,
@@ -6310,7 +7269,18 @@ function App() {
       maxHeight: 60,
       overflow: 'auto'
     }
-  }, bulk.errors.join('\n'))) : React.createElement("div", {
+  }, bulk.errors.join('\n'))) : React.createElement(React.Fragment, null, receipts.some(r => selected.has(r.id) && isClaim(r)) && React.createElement("div", {
+    className: "row",
+    style: {
+      gap: 6
+    }
+  }, React.createElement("span", {
+    className: "small muted grow"
+  }, "Mark reimbursable ones"), Object.entries(CLAIM_LABEL).map(([k, l]) => React.createElement("button", {
+    key: k,
+    className: "chip btn",
+    onClick: () => bulkClaim(k)
+  }, l))), React.createElement("div", {
     className: "row"
   }, React.createElement("button", {
     className: "btn",
@@ -6328,7 +7298,43 @@ function App() {
     className: "btn primary",
     disabled: !selected.size,
     onClick: bulkReread
-  }, "AI re-analyse (", receipts.filter(r => selected.has(r.id) && (r.pages || []).length).length, ")"))), loaded && dupPairs.length > 0 && React.createElement("div", {
+  }, "AI re-analyse (", receipts.filter(r => selected.has(r.id) && (r.pages || []).length).length, ")")))), toast && React.createElement("div", {
+    className: 'banner ' + toast.kind,
+    onClick: () => setToast(null)
+  }, toast.text), backup.error && navigator.onLine !== false && React.createElement("div", {
+    className: "banner err row",
+    style: {
+      justifyContent: 'space-between'
+    }
+  }, React.createElement("span", null, "Drive backup failed", backup.last ? `. Last good one: ${new Date(backup.last).toLocaleDateString('en-AU')}` : '', ". ", backup.error), React.createElement("button", {
+    className: "chip btn",
+    disabled: backup.busy,
+    onClick: () => driveSync.run()
+  }, backup.busy ? 'Trying...' : 'Retry')), waitingCount > 0 && React.createElement("div", {
+    className: "banner info row",
+    style: {
+      justifyContent: 'space-between'
+    }
+  }, React.createElement("span", null, waitingText), read.problem === 'no_key' || read.problem === 'key' ? React.createElement("button", {
+    className: "chip btn",
+    onClick: () => setShowSettings(true)
+  }, "Settings") : read.problem ? React.createElement("button", {
+    className: "chip btn",
+    onClick: () => reader.run()
+  }, "Try now") : null), checkCount > 0 && !selecting && !filter.review && React.createElement("div", {
+    className: "banner row",
+    style: {
+      background: 'var(--amber-soft)',
+      color: 'var(--amber)',
+      justifyContent: 'space-between'
+    }
+  }, React.createElement("span", null, checkCount, " to check"), React.createElement("button", {
+    className: "chip btn",
+    onClick: () => setFilter({
+      ...EMPTY_FILTER,
+      review: true
+    })
+  }, "Check")), loaded && dupPairs.length > 0 && React.createElement("div", {
     className: "banner",
     style: {
       background: 'var(--amber-soft)',
@@ -6355,7 +7361,10 @@ function App() {
     onSelectAll: selectAll
   }), !selecting && React.createElement("button", {
     className: "fab",
-    onClick: () => setCapturing(true),
+    onClick: () => {
+      setToast(null);
+      setCapturing('snap');
+    },
     "aria-label": "Add receipt"
   }, "+"));
 }
@@ -6365,7 +7374,9 @@ window.__receipts = {
   buildExportZip,
   importData,
   dbGetAll,
-  detectReceipt
+  detectReceipt,
+  buildCSV,
+  reader
 };
 ReactDOM.createRoot(document.getElementById('root')).render(React.createElement(ErrorBoundary, null, React.createElement(App, null)));
 </script>
