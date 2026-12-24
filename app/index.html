@@ -406,7 +406,7 @@ const {
   useMemo,
   useCallback
 } = React;
-const BUILD_VERSION = '2026-10-01a-drive-relay-autosync';
+const BUILD_VERSION = '2026-12-24a-review-fixes';
 const ERR_KEY = 'receipts_errors';
 const logError = (where, e) => {
   try {
@@ -688,7 +688,7 @@ const parseDate = txt => {
   if (y < 100) y += 2000;
   const mo = +m[2],
     d = +m[1];
-  if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+  if (mo < 1 || mo > 12 || d < 1 || d > new Date(y, mo, 0).getDate()) return null;
   return `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
 };
 const gstOf = total => {
@@ -1516,9 +1516,12 @@ const extractReceipt = async (pageDataUrls, apiKey, categories, tags) => {
     text: `These are pages of one receipt photographed in Australia. Extract the fields.\n` + `Allowed categories: ${categories.join(', ')}. Allowed tags: ${tags.join(', ')}.\n` + `For items_summary give the plainest name for what was bought, one to four words, the way the owner writes them: "Fuel", "Gas", "Water", "Electricity", "Rates instalment 3", "Groceries", "Coffee", "AirPods Pro", "Braun shaver 9477cc", "Samsung Jet 95 stick vac". Brand plus model for a durable good, the plain type for everything else. No quantities, litres, unit prices or lists of line items. ` + `receipt_number must identify this one document. Utility bills often print only an account or reference number, which repeats on every bill: put that in account_number and leave receipt_number null. ` + `Mark a field's confidence "low" when the print is faint, partly cut off, ambiguous, or you had to guess. ` + `Dates in Australia are day first. If a field is not on the receipt at all, return null and mark it low.`
   });
   let resp;
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 90000);
   try {
     resp = await fetch(ANTHROPIC_URL, {
       method: 'POST',
+      signal: ctl.signal,
       headers: {
         'Content-Type': 'application/json',
         'x-api-key': apiKey,
@@ -1542,11 +1545,13 @@ const extractReceipt = async (pageDataUrls, apiKey, categories, tags) => {
       })
     });
   } catch (ne) {
-    const e = new Error('Network request failed. Are you online?');
+    clearTimeout(timer);
+    const e = new Error(ctl.signal.aborted ? 'No answer after 90 seconds. The connection may be too slow' : 'Network request failed. Are you online?');
     e.kind = 'network';
     throw e;
   }
   if (!resp.ok) {
+    clearTimeout(timer);
     let msg = '';
     try {
       const j = await resp.json();
@@ -1557,7 +1562,16 @@ const extractReceipt = async (pageDataUrls, apiKey, categories, tags) => {
     e.status = resp.status;
     throw e;
   }
-  const j = await resp.json();
+  let j;
+  try {
+    j = await resp.json();
+  } catch (_) {
+    const e = new Error('The connection dropped before the answer arrived');
+    e.kind = 'network';
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
   const text = (j.content || []).filter(c => c.type === 'text').map(c => c.text).join('').trim();
   try {
     return JSON.parse(text);
@@ -1780,6 +1794,7 @@ const relayPush = async () => {
     const id = idFromFileName(f.name);
     if (id) byId[id] = f;
   });
+  if (!receipts.length && Object.keys(byId).length) throw new Error('This phone has no receipts but Drive does, so nothing was overwritten. Tap Restore from Drive');
   let up = 0,
     renamed = 0;
   for (const r of receipts) for (const [i, pid] of (r.pages || []).entries()) {
@@ -1897,8 +1912,14 @@ const driveSync = (() => {
   const run = async (force = false) => {
     if (!(force ? linked() : ready())) return null;
     if (running) {
-      again = true;
-      return running;
+      if (!force) {
+        again = true;
+        return running;
+      }
+      try {
+        await running;
+      } catch (_) {}
+      return run(true);
     }
     clearTimeout(timer);
     timer = null;
@@ -2144,6 +2165,8 @@ const extractPages = async (blobs, settings) => {
   for (const b of blobs) {
     const c = await blobToCanvas(b, 1568);
     urls.push(c.toDataURL('image/jpeg', 0.85));
+    c.width = 0;
+    c.height = 0;
   }
   return extractReceipt(urls, settings.apiKey, settings.categories, settings.tags);
 };
@@ -3314,6 +3337,7 @@ const findDuplicates = (receipts, ignored) => {
   for (let i = 0; i < receipts.length; i++) for (let j = i + 1; j < receipts.length; j++) {
     const a = receipts[i],
       b = receipts[j];
+    if (a.date !== b.date && !sameTotal(a.total, b.total)) continue;
     if (ig.has(pairKey(a, b))) continue;
     const reason = duplicateReason(a, b);
     if (reason) out.push({
@@ -3505,10 +3529,7 @@ function DuplicateReview({
         if (b) blobs.push(b);
       }
       const data = await extractPages(blobs, settings);
-      if (readingRef.current === r.id) await openEdit(r, {
-        ...draftFromExtraction(data, settings, r),
-        total: undefined
-      });
+      if (readingRef.current === r.id) await openEdit(r, draftFromExtraction(data, settings, r));
     } catch (e) {
       alert(extractErrMsg(e));
     }
@@ -3969,11 +3990,17 @@ function CaptureFlow({
   receipts
 }) {
   const [stage, setStage] = useState('choose');
-  useBack(stage !== 'choose', () => {
+  const readRun = useRef(0);
+  const [backs, setBacks] = useState(0);
+  useBack(stage !== 'choose' && 'step' + backs, () => {
+    setBacks(n => n + 1);
     if (stage === 'camera') setStage(pages.length ? 'pages' : 'choose');else if (stage === 'crop') {
       setRawCanvas(null);
       setStage('camera');
-    } else if (stage === 'review' || stage === 'pages' || stage === 'dup') setStage(pages.length ? 'pages' : 'choose');else setStage('choose');
+    } else if (stage === 'extracting') {
+      readRun.current++;
+      setStage('pages');
+    } else if (stage === 'review') setStage(pages.length ? 'pages' : 'choose');else if (stage === 'dup') closeDup();else setStage('choose');
   });
   const fileRef = useRef(null);
   const [rawCanvas, setRawCanvas] = useState(null);
@@ -4007,14 +4034,18 @@ function CaptureFlow({
   };
   const removePage = id => setPages(p => p.filter(x => x.id !== id));
   const runExtract = async () => {
+    const run = ++readRun.current;
     setStage('extracting');
     setErr(null);
-    let data = null;
+    let data = null,
+      problem = null;
     try {
       data = await extractPages(pages.map(p => p.blob), settings);
     } catch (e) {
-      setErr(extractErrMsg(e));
+      problem = extractErrMsg(e);
     }
+    if (run !== readRun.current) return;
+    setErr(problem);
     setDraft(draftFromExtraction(data, settings, null));
     setStage('review');
   };
@@ -4045,6 +4076,13 @@ function CaptureFlow({
   };
   const [dupState, setDupState] = useState(null);
   const dupRef = useRef(null);
+  const closeDup = () => {
+    const d = dupRef.current || {
+      saved: dupState.saved,
+      removedId: null
+    };
+    onSaved(d.saved, d.removedId);
+  };
   const skipExtract = () => {
     setDraft({
       id: uid(),
@@ -4080,13 +4118,7 @@ function CaptureFlow({
         removedId: null
       };
     },
-    onClose: () => {
-      const d = dupRef.current || {
-        saved: dupState.saved,
-        removedId: null
-      };
-      onSaved(d.saved, d.removedId);
-    },
+    onClose: closeDup,
     onEdited: full => {
       if (full.id === dupState.saved.id) {
         dupRef.current = {
@@ -4125,7 +4157,13 @@ function CaptureFlow({
       flexDirection: 'column',
       gap: 10
     }
-  }, React.createElement("button", {
+  }, pages.length > 0 && React.createElement("button", {
+    className: "btn wide",
+    style: {
+      padding: 16
+    },
+    onClick: () => setStage('pages')
+  }, "Continue with ", pages.length, " page", pages.length === 1 ? '' : 's'), React.createElement("button", {
     className: "btn primary wide",
     style: {
       padding: 16
@@ -4510,7 +4548,7 @@ function ReceiptForm({
     }
   }, "x"))), onAddPage && React.createElement("button", {
     className: "add",
-    onClick: onAddPage
+    onClick: () => onAddPage(r)
   }, "+ Add page"))), React.createElement("div", {
     className: "card"
   }, React.createElement("div", {
@@ -4727,14 +4765,18 @@ function ReceiptDetail({
 }) {
   const [pages, setPages] = useState([]);
   const [editing, setEditing] = useState(false);
+  const [editDraft, setEditDraft] = useState(null);
   const [viewer, setViewer] = useState(null);
   const [adding, setAdding] = useState(false);
   const [rescan, setRescan] = useState(null);
   const [reading, setReading] = useState(false);
   const [readErr, setReadErr] = useState(null);
-  useBack(editing, () => setEditing(false));
+  useBack(editing, () => {
+    setEditing(false);
+    setEditDraft(null);
+  });
   useBack(viewer !== null, () => setViewer(null));
-  useBack(adding, () => setAdding(false));
+  useBack(adding, () => endAdding());
   useBack(!!rescan, () => setRescan(null));
   const reread = async () => {
     if (!pages.length || reading) return;
@@ -4776,11 +4818,18 @@ function ReceiptDetail({
     const full = {
       ...receipt,
       ...rec,
+      pages: receipt.pages,
+      thumb: receipt.thumb,
       updatedAt: new Date().toISOString()
     };
     await dbPut('receipts', full);
     onChanged(full);
     setEditing(false);
+    setEditDraft(null);
+  };
+  const endAdding = () => {
+    setAdding(false);
+    if (editDraft) setEditing(true);
   };
   useEffect(() => {
     (async () => {
@@ -4816,6 +4865,7 @@ function ReceiptDetail({
     const full = {
       ...receipt,
       pages: rest,
+      thumb: (receipt.pages || [])[0] === id ? null : receipt.thumb,
       updatedAt: new Date().toISOString()
     };
     await dbPut('receipts', full);
@@ -4834,13 +4884,13 @@ function ReceiptDetail({
     };
     await dbPut('receipts', full);
     onChanged(full);
-    setAdding(false);
+    endAdding();
   };
   if (adding) return React.createElement(AddPageFlow, {
     settings: settings,
     setSettings: setSettings,
     onDone: addPageDone,
-    onCancel: () => setAdding(false)
+    onCancel: endAdding
   });
   if (rescan) return React.createElement(ReceiptForm, {
     key: 'rescan-' + receipt.id + '-' + rescan.stamp,
@@ -4860,7 +4910,7 @@ function ReceiptDetail({
   });
   if (editing) return React.createElement(ReceiptForm, {
     key: 'edit-' + receipt.id,
-    draft: {
+    draft: editDraft || {
       ...receipt,
       total: receipt.total ?? '',
       gstIncluded: !!receipt.gstIncluded,
@@ -4870,9 +4920,13 @@ function ReceiptDetail({
     settings: settings,
     setSettings: setSettings,
     onSave: save,
-    onCancel: () => setEditing(false),
+    onCancel: () => {
+      setEditing(false);
+      setEditDraft(null);
+    },
     onRemovePage: removePage,
-    onAddPage: () => {
+    onAddPage: typed => {
+      setEditDraft(typed);
       setEditing(false);
       setAdding(true);
     },
@@ -4926,7 +4980,7 @@ function ReceiptDetail({
     style: {
       marginTop: 2
     }
-  }, receipt.items ? receipt.merchant || 'Unknown merchant' : '', receipt.items && receipt.merchant ? ' · ' : '', fmtDate(receipt.date) || 'No date')), React.createElement("div", {
+  }, receipt.items ? receipt.merchant || 'Unknown merchant' : '', receipt.items ? ' · ' : '', fmtDate(receipt.date) || 'No date')), React.createElement("div", {
     style: {
       fontSize: 24,
       fontWeight: 700,
