@@ -100,7 +100,7 @@
   <script type="text/babel" data-presets="react">
     const { useState, useEffect, useRef, useMemo, useCallback } = React;
 
-    const BUILD_VERSION = '2026-10-01a-drive-relay-autosync';
+    const BUILD_VERSION = '2026-12-24a-review-fixes';
     // Last errors are kept on the device so a blank screen can be explained from Settings, Diagnostics.
     const ERR_KEY = 'receipts_errors';
     const logError = (where, e) => {
@@ -235,7 +235,7 @@
       if (!m) { const d = t.match(/^(\d{2})(\d{2})(\d{4})$/); if (d) m = [null, d[1], d[2], d[3]]; else { const e = t.match(/^(\d{2})(\d{2})(\d{2})$/); if (e) m = [null, e[1], e[2], e[3]]; } }
       if (!m) return null;
       let y = m[3] ? +m[3] : new Date().getFullYear(); if (y < 100) y += 2000;
-      const mo = +m[2], d = +m[1]; if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+      const mo = +m[2], d = +m[1]; if (mo < 1 || mo > 12 || d < 1 || d > new Date(y, mo, 0).getDate()) return null;
       return `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
     };
     const gstOf = (total) => { const t = +total; return isNaN(t) ? null : Math.round(t / 11 * 100) / 100; };
@@ -631,9 +631,10 @@
         `Mark a field's confidence "low" when the print is faint, partly cut off, ambiguous, or you had to guess. ` +
         `Dates in Australia are day first. If a field is not on the receipt at all, return null and mark it low.` });
       let resp;
+      const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 90000);
       try {
         resp = await fetch(ANTHROPIC_URL, {
-          method: 'POST',
+          method: 'POST', signal: ctl.signal,
           headers: { 'Content-Type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
           body: JSON.stringify({
             model: 'claude-opus-5',
@@ -642,12 +643,16 @@
             messages: [{ role: 'user', content }]
           })
         });
-      } catch (ne) { const e = new Error('Network request failed. Are you online?'); e.kind = 'network'; throw e; }
+      } catch (ne) { clearTimeout(timer); const e = new Error(ctl.signal.aborted ? 'No answer after 90 seconds. The connection may be too slow' : 'Network request failed. Are you online?'); e.kind = 'network'; throw e; }
       if (!resp.ok) {
+        clearTimeout(timer);
         let msg = ''; try { const j = await resp.json(); msg = (j.error && j.error.message) || ''; } catch (_) {}
         const e = new Error(msg || `HTTP ${resp.status}`); e.kind = 'http'; e.status = resp.status; throw e;
       }
-      const j = await resp.json();
+      let j;
+      try { j = await resp.json(); }
+      catch (_) { const e = new Error('The connection dropped before the answer arrived'); e.kind = 'network'; throw e; }
+      finally { clearTimeout(timer); }
       const text = (j.content || []).filter(c => c.type === 'text').map(c => c.text).join('').trim();
       try { return JSON.parse(text); }
       catch (_) { const m = text.match(/\{[\s\S]*\}/); if (m) { try { return JSON.parse(m[0]); } catch (__) {} } const e = new Error('The model returned something that was not JSON.'); e.kind = 'bad_response'; throw e; }
@@ -752,6 +757,8 @@
       const settings = loadSettings();
       const { files } = await relayCall({ action: 'list' });
       const byId = {}; (files || []).forEach(f => { const id = idFromFileName(f.name); if (id) byId[id] = f; });
+      // Android can clear an app's database. Never let an empty phone replace the list of a Drive folder that has receipts.
+      if (!receipts.length && Object.keys(byId).length) throw new Error('This phone has no receipts but Drive does, so nothing was overwritten. Tap Restore from Drive');
       let up = 0, renamed = 0;
       for (const r of receipts) for (const [i, pid] of (r.pages || []).entries()) {
         const want = pageFileName(r, i, pid);
@@ -806,7 +813,8 @@
       const dirty = () => lsGet(RELAY_DIRTY_KEY) === '1';
       const run = async (force = false) => {
         if (!(force ? linked() : ready())) return null;
-        if (running) { again = true; return running; }
+        // A forced sync must report its own result, not that of a background run already under way
+        if (running) { if (!force) { again = true; return running; } try { await running; } catch (_) {} return run(true); }
         clearTimeout(timer); timer = null;
         st.busy = true; emit();
         running = (async () => {
@@ -923,7 +931,7 @@
     // ---------- Extraction helpers shared by the capture flow and the re-read button ----------
     const extractPages = async (blobs, settings) => {
       const urls = [];
-      for (const b of blobs) { const c = await blobToCanvas(b, 1568); urls.push(c.toDataURL('image/jpeg', 0.85)); }
+      for (const b of blobs) { const c = await blobToCanvas(b, 1568); urls.push(c.toDataURL('image/jpeg', 0.85)); c.width = 0; c.height = 0; }
       return extractReceipt(urls, settings.apiKey, settings.categories, settings.tags);
     };
     // Build a form draft from an extraction result. `base` is an existing receipt for a re-read, or null for a new one.
@@ -1281,7 +1289,9 @@
     const findDuplicates = (receipts, ignored) => {
       const ig = new Set(ignored || []); const out = [];
       for (let i = 0; i < receipts.length; i++) for (let j = i + 1; j < receipts.length; j++) {
-        const a = receipts[i], b = receipts[j]; if (ig.has(pairKey(a, b))) continue;
+        const a = receipts[i], b = receipts[j];
+        if (a.date !== b.date && !sameTotal(a.total, b.total)) continue; // every reason needs one of these; skips the slow name comparison
+        if (ig.has(pairKey(a, b))) continue;
         const reason = duplicateReason(a, b); if (reason) out.push({ a, b, reason });
       }
       return out;
@@ -1345,7 +1355,7 @@
         try {
           const blobs = []; for (const pid of r.pages) { const b = await dbGetImageBlob(pid); if (b) blobs.push(b); }
           const data = await extractPages(blobs, settings);
-          if (readingRef.current === r.id) await openEdit(r, { ...draftFromExtraction(data, settings, r), total: undefined });
+          if (readingRef.current === r.id) await openEdit(r, draftFromExtraction(data, settings, r));
         } catch (e) { alert(extractErrMsg(e)); }
         readingRef.current = null; setReading(null);
       };
@@ -1453,10 +1463,15 @@
     function CaptureFlow({ settings, setSettings, onSaved, onCancel, existing, receipts }) {
       // existing: receipt being edited to add pages to (optional)
       const [stage, setStage] = useState('choose'); // choose | camera | crop | pages | extracting | review
-      useBack(stage !== 'choose', () => {
+      const readRun = useRef(0); // bumped when a read is abandoned, so a late answer cannot pull the screen back
+      const [backs, setBacks] = useState(0); // Back uses up its history entry; a new key makes useBack push another
+      useBack(stage !== 'choose' && 'step' + backs, () => {
+        setBacks(n => n + 1);
         if (stage === 'camera') setStage(pages.length ? 'pages' : 'choose');
         else if (stage === 'crop') { setRawCanvas(null); setStage('camera'); }
-        else if (stage === 'review' || stage === 'pages' || stage === 'dup') setStage(pages.length ? 'pages' : 'choose');
+        else if (stage === 'extracting') { readRun.current++; setStage('pages'); }
+        else if (stage === 'review') setStage(pages.length ? 'pages' : 'choose');
+        else if (stage === 'dup') closeDup(); // already saved, so there is nothing to go back to
         else setStage('choose');
       });
       const fileRef = useRef(null);
@@ -1472,9 +1487,12 @@
       };
       const removePage = (id) => setPages(p => p.filter(x => x.id !== id));
       const runExtract = async () => {
+        const run = ++readRun.current;
         setStage('extracting'); setErr(null);
-        let data = null;
-        try { data = await extractPages(pages.map(p => p.blob), settings); } catch (e) { setErr(extractErrMsg(e)); }
+        let data = null, problem = null;
+        try { data = await extractPages(pages.map(p => p.blob), settings); } catch (e) { problem = extractErrMsg(e); }
+        if (run !== readRun.current) return;
+        setErr(problem);
         setDraft(draftFromExtraction(data, settings, null));
         setStage('review');
       };
@@ -1490,14 +1508,16 @@
       };
       const [dupState, setDupState] = useState(null);
       const dupRef = useRef(null); // the latest survivor, read on close (state would be stale inside the close handler)
+      const closeDup = () => { const d = dupRef.current || { saved: dupState.saved, removedId: null }; onSaved(d.saved, d.removedId); };
       const skipExtract = () => { setDraft({ id: uid(), merchant: '', date: todayISO(), total: '', gstIncluded: false, currency: settings.currency, category: '', tags: [], comments: '', items: '', unsure: [], needsReview: false, createdAt: new Date().toISOString() }); setStage('review'); };
       if (stage === 'dup' && !dupState) { setStage('review'); }
-      if (stage === 'dup' && dupState) return <DuplicateReview pairs={dupState.pairs} newId={dupState.saved.id} settings={settings} setSettings={setSettings} onResolved={(kind, survivor, removedId) => { dupRef.current = survivor ? { saved: survivor, removedId } : { saved: dupState.saved, removedId: null }; }} onClose={() => { const d = dupRef.current || { saved: dupState.saved, removedId: null }; onSaved(d.saved, d.removedId); }} onEdited={(full) => { if (full.id === dupState.saved.id) { dupRef.current = { ...(dupRef.current || { removedId: null }), saved: full }; setDupState(ds => ({ ...ds, saved: full })); } }} />;
+      if (stage === 'dup' && dupState) return <DuplicateReview pairs={dupState.pairs} newId={dupState.saved.id} settings={settings} setSettings={setSettings} onResolved={(kind, survivor, removedId) => { dupRef.current = survivor ? { saved: survivor, removedId } : { saved: dupState.saved, removedId: null }; }} onClose={closeDup} onEdited={(full) => { if (full.id === dupState.saved.id) { dupRef.current = { ...(dupRef.current || { removedId: null }), saved: full }; setDupState(ds => ({ ...ds, saved: full })); } }} />;
       crumb('capture:' + stage);
       if (stage === 'choose') return (
         <div className="sheet">
           <div className="topbar"><button className="btn" onClick={onCancel}>Cancel</button><h1 style={{ fontSize: 18 }}>New receipt</h1><span style={{ width: 70 }} /></div>
           <div style={{ padding: '8px 12px', display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {pages.length > 0 && <button className="btn wide" style={{ padding: 16 }} onClick={() => setStage('pages')}>Continue with {pages.length} page{pages.length === 1 ? '' : 's'}</button>}
             <button className="btn primary wide" style={{ padding: 16 }} onClick={() => setStage('camera')}>Take a photo</button>
             <button className="btn wide" style={{ padding: 16 }} onClick={() => fileRef.current && fileRef.current.click()}>Choose from gallery</button>
             <input ref={fileRef} type="file" accept="image/*" hidden onChange={e => e.target.files[0] && onPick(e.target.files[0])} />
@@ -1598,7 +1618,7 @@
                   {onRemovePage && <button onClick={() => onRemovePage(p.id)} style={{ position: 'absolute', top: -6, right: -6, width: 24, height: 24, borderRadius: 12, background: '#B23A3A', color: '#fff', border: 'none', fontSize: 14, lineHeight: 1 }}>x</button>}
                 </div>
               ))}
-              {onAddPage && <button className="add" onClick={onAddPage}>+ Add page</button>}
+              {onAddPage && <button className="add" onClick={() => onAddPage(r)}>+ Add page</button>}
             </div>
           </div>
           <div className="card">
@@ -1662,12 +1682,13 @@
     function ReceiptDetail({ receipt, settings, setSettings, onClose, onChanged, onDeleted }) {
       const [pages, setPages] = useState([]);
       const [editing, setEditing] = useState(false);
+      const [editDraft, setEditDraft] = useState(null); // typed edits, kept while a page is added from the form
       const [viewer, setViewer] = useState(null);
       const [adding, setAdding] = useState(false);
       const [rescan, setRescan] = useState(null); const [reading, setReading] = useState(false); const [readErr, setReadErr] = useState(null);
-      useBack(editing, () => setEditing(false));
+      useBack(editing, () => { setEditing(false); setEditDraft(null); });
       useBack(viewer !== null, () => setViewer(null));
-      useBack(adding, () => setAdding(false));
+      useBack(adding, () => endAdding());
       useBack(!!rescan, () => setRescan(null));
       const reread = async () => {
         if (!pages.length || reading) return; setReading(true); setReadErr(null);
@@ -1681,14 +1702,16 @@
         (async () => { const out = []; for (const id of receipt.pages || []) { const b = await dbGetImageBlob(id); if (b) { const url = URL.createObjectURL(b); urls.push(url); out.push({ id, blob: b, url }); } } setPages(out); })();
         return () => urls.forEach(u => URL.revokeObjectURL(u));
       }, [receipt.pages]);
-      const save = async (rec) => { const full = { ...receipt, ...rec, updatedAt: new Date().toISOString() }; await dbPut('receipts', full); onChanged(full); setEditing(false); };
+      const save = async (rec) => { // pages and thumb come from the live receipt: the form's copy is from when it opened, and a page may have gone since
+        const full = { ...receipt, ...rec, pages: receipt.pages, thumb: receipt.thumb, updatedAt: new Date().toISOString() }; await dbPut('receipts', full); onChanged(full); setEditing(false); setEditDraft(null); };
+      const endAdding = () => { setAdding(false); if (editDraft) setEditing(true); };
       useEffect(() => { (async () => { const first = (receipt.pages || [])[0]; if (!first && receipt.thumb) { const full = { ...receipt, thumb: null }; await dbPut('receipts', full); onChanged(full); } else if (first && !receipt.thumb) { const b = await dbGetImageBlob(first); if (b) { const full = { ...receipt, thumb: await makeThumb(b) }; await dbPut('receipts', full); onChanged(full); } } })(); }, [receipt.pages]);
       const del = async () => { for (const id of receipt.pages || []) await dbDel('images', id); await dbDel('receipts', receipt.id); onDeleted(receipt.id); };
-      const removePage = async (id) => { await dbDel('images', id); const rest = (receipt.pages || []).filter(p => p !== id); const full = { ...receipt, pages: rest, updatedAt: new Date().toISOString() }; await dbPut('receipts', full); onChanged(full); };
-      const addPageDone = async (blob) => { const id = uid(); await dbPut('images', { id, blob }); const full = { ...receipt, pages: [...(receipt.pages || []), id], updatedAt: new Date().toISOString() }; await dbPut('receipts', full); onChanged(full); setAdding(false); };
-      if (adding) return <AddPageFlow settings={settings} setSettings={setSettings} onDone={addPageDone} onCancel={() => setAdding(false)} />;
+      const removePage = async (id) => { await dbDel('images', id); const rest = (receipt.pages || []).filter(p => p !== id); const full = { ...receipt, pages: rest, thumb: (receipt.pages || [])[0] === id ? null : receipt.thumb, updatedAt: new Date().toISOString() }; await dbPut('receipts', full); onChanged(full); };
+      const addPageDone = async (blob) => { const id = uid(); await dbPut('images', { id, blob }); const full = { ...receipt, pages: [...(receipt.pages || []), id], updatedAt: new Date().toISOString() }; await dbPut('receipts', full); onChanged(full); endAdding(); };
+      if (adding) return <AddPageFlow settings={settings} setSettings={setSettings} onDone={addPageDone} onCancel={endAdding} />;
       if (rescan) return <ReceiptForm key={'rescan-' + receipt.id + '-' + rescan.stamp} draft={{ ...rescan, total: rescan.total ?? '' }} pages={pages} settings={settings} setSettings={setSettings} onSave={async (rec) => { await save(rec); setRescan(null); }} onCancel={() => setRescan(null)} title="Check the AI re-analysis" />;
-      if (editing) return <ReceiptForm key={'edit-' + receipt.id} draft={{ ...receipt, total: receipt.total ?? '', gstIncluded: !!receipt.gstIncluded, tags: receipt.tags || [] }} pages={pages} settings={settings} setSettings={setSettings} onSave={save} onCancel={() => setEditing(false)} onRemovePage={removePage} onAddPage={() => { setEditing(false); setAdding(true); }} title="Edit receipt" onDelete={del} />;
+      if (editing) return <ReceiptForm key={'edit-' + receipt.id} draft={editDraft || { ...receipt, total: receipt.total ?? '', gstIncluded: !!receipt.gstIncluded, tags: receipt.tags || [] }} pages={pages} settings={settings} setSettings={setSettings} onSave={save} onCancel={() => { setEditing(false); setEditDraft(null); }} onRemovePage={removePage} onAddPage={(typed) => { setEditDraft(typed); setEditing(false); setAdding(true); }} title="Edit receipt" onDelete={del} />;
       const col = catColour(receipt.category, settings.categories);
       return (
         <div className="sheet">
@@ -1699,7 +1722,7 @@
             <div className="row" style={{ alignItems: 'flex-start', justifyContent: 'space-between' }}>
               <div className="grow">
                 <div style={{ fontSize: 20, fontWeight: 700, lineHeight: 1.25 }}>{receipt.items || receipt.merchant || 'Receipt'}</div>
-                <div className="muted" style={{ marginTop: 2 }}>{receipt.items ? (receipt.merchant || 'Unknown merchant') : ''}{receipt.items && receipt.merchant ? ' · ' : ''}{fmtDate(receipt.date) || 'No date'}</div>
+                <div className="muted" style={{ marginTop: 2 }}>{receipt.items ? (receipt.merchant || 'Unknown merchant') : ''}{receipt.items ? ' · ' : ''}{fmtDate(receipt.date) || 'No date'}</div>
               </div>
               <div style={{ fontSize: 24, fontWeight: 700, whiteSpace: 'nowrap' }} className="amt">{fmtMoney(receipt.total, receipt.currency) || 'No total'}</div>
             </div>

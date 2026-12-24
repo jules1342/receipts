@@ -12,7 +12,8 @@ self.addEventListener('install', (e) => {
 self.addEventListener('activate', (e) => {
   e.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.map((k) => (k === CACHE ? null : caches.delete(k)))))
+      // Macro and Heavy share this origin, so only ever delete caches that belong to this app
+      .then((keys) => Promise.all(keys.filter((k) => k.startsWith('receipts-') && k !== CACHE).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });
@@ -28,8 +29,7 @@ self.addEventListener('fetch', (e) => {
     e.respondWith(
       fetch(req)
         .then((resp) => {
-          const copy = resp.clone();
-          caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {});
+          if (resp.ok) { const copy = resp.clone(); caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {}); }
           return resp;
         })
         .catch(() => caches.match(req).then((r) => r || caches.match('./index.html')))
@@ -41,8 +41,7 @@ self.addEventListener('fetch', (e) => {
     caches.match(req).then((cached) =>
       cached ||
       fetch(req).then((resp) => {
-        const copy = resp.clone();
-        caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {});
+        if (resp.ok) { const copy = resp.clone(); caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {}); }
         return resp;
       })
     )
